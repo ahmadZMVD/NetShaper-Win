@@ -1,0 +1,75 @@
+name: Build and Release Windows Binary
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v7.1.0)'
+        required: true
+        default: 'v7.1.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go from go.mod
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Resolve release tag
+        id: version
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $tag = "${{ inputs.tag }}"
+          } else {
+            $tag = "${{ github.ref_name }}"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Release tag: $tag"
+
+      - name: Run go vet and unit tests
+        shell: pwsh
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go vet ./...
+          go test -count=1 -skip "TestUT40_Win32WebViewHostHandleLeakAndThemeSoak" ./...
+
+      - name: Build NetShaper.exe (Windows amd64, zero-CGO)
+        shell: pwsh
+        env:
+          CGO_ENABLED: "0"
+          GOOS: windows
+          GOARCH: amd64
+        run: |
+          $tag = "${{ steps.version.outputs.tag }}"
+          go build -trimpath -ldflags "-H=windowsgui -s -w -X main.BuildVersion=$tag" -o NetShaper.exe .
+          $hash = (Get-FileHash -Path .\NetShaper.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  NetShaper.exe" | Set-Content -Path .\SHA256SUMS.txt -Encoding ascii
+          Get-Content .\SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.version.outputs.tag }}"
+          $exists = gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag NetShaper.exe SHA256SUMS.txt --clobber
+          } else {
+            gh release create $tag NetShaper.exe SHA256SUMS.txt `
+              --title "NetShaper $tag" `
+              --notes "Native zero-CGO Windows 11 build of NetShaper ($tag). Verify download integrity with SHA256SUMS.txt."
+          }
