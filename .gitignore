@@ -1,0 +1,60 @@
+# --- Compiled Binaries & Build Outputs ---
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+netshaper
+dist/
+build/
+out/
+# Note: resource_windows_amd64.syso is intentionally tracked for Windows icon & DPI manifest.
+
+# --- NetShaper Runtime State, Logs & Telemetry (Never Commit Personal State) ---
+netshaper_ui.json
+codespace_state_cache.json
+netshaper_history.log
+netshaper_metrics*.ndjson
+*.log
+*.ndjson
+*.jsonl
+*.jsonl.gz
+log_archive/
+
+# --- Temporary, Atomic Staging & Backup Files ---
+*.tmp
+*.stage
+*.bak
+*.swp
+*.swo
+*~
+
+# --- Local Audit, Simulation & Packaging Outputs ---
+artifacts/
+conductor/
+forensic_audit/
+SHA256SUMS.txt
+*.zip
+*.tar.gz
+stage*_sim_results.json
+win_*_simulation_results.json
+win_gold_audit_and_bench.json
+
+# --- Python Cache (Verification Scripts) ---
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+
+# --- Environment Secrets ---
+.env
+.env.*
+
+# --- IDE & OS Junk ---
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
