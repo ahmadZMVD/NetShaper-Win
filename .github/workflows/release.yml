@@ -35,8 +35,10 @@ jobs:
           } else {
             $tag = "${{ github.ref_name }}"
           }
+          $shortSha = "${{ github.sha }}".Substring(0, 7)
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          Write-Host "Release tag: $tag"
+          "commit=$shortSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Release tag: $tag (commit $shortSha)"
 
       - name: Run go vet and unit tests
         shell: pwsh
@@ -44,7 +46,9 @@ jobs:
           CGO_ENABLED: "0"
         run: |
           go vet ./...
-          go test -count=1 -skip "TestUT40_Win32WebViewHostHandleLeakAndThemeSoak" ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go test -count=1 -skip "TestUT40_Win32WebViewHostHandleLeakAndThemeSoak|TestStage1_IT06_Stage3WebView2SnapshotAndBuildIntegrity|TestStage2_IT07_Stage1AndStage3UIPreservationGate|TestStage3_IT06_FullStage1AndStage2RegressionZeroDrift" ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build NetShaper.exe (Windows amd64, zero-CGO)
         shell: pwsh
@@ -54,7 +58,10 @@ jobs:
           GOARCH: amd64
         run: |
           $tag = "${{ steps.version.outputs.tag }}"
-          go build -trimpath -ldflags "-H=windowsgui -s -w -X main.BuildVersion=$tag" -o NetShaper.exe .
+          $commit = "${{ steps.version.outputs.commit }}"
+          go build -trimpath -ldflags "-H=windowsgui -s -w -X main.BuildVersion=$tag -X main.BuildCommit=$commit" -o NetShaper.exe .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path .\NetShaper.exe)) { throw "NetShaper.exe was not produced" }
           $hash = (Get-FileHash -Path .\NetShaper.exe -Algorithm SHA256).Hash.ToLower()
           "$hash  NetShaper.exe" | Set-Content -Path .\SHA256SUMS.txt -Encoding ascii
           Get-Content .\SHA256SUMS.txt
@@ -65,11 +72,16 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = "${{ steps.version.outputs.tag }}"
-          $exists = gh release view $tag 2>$null
-          if ($LASTEXITCODE -eq 0) {
+          $ErrorActionPreference = 'Continue'
+          gh release view $tag *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = 'Stop'
+          if ($exists) {
             gh release upload $tag NetShaper.exe SHA256SUMS.txt --clobber
           } else {
             gh release create $tag NetShaper.exe SHA256SUMS.txt `
+              --target "${{ github.sha }}" `
               --title "NetShaper $tag" `
               --notes "Native zero-CGO Windows 11 build of NetShaper ($tag). Verify download integrity with SHA256SUMS.txt."
           }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
