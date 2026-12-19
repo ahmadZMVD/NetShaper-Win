@@ -4,9 +4,9 @@ package main
 
 import (
 	"context"
-	"os/exec"
+
 	"strings"
-	"syscall"
+
 	"time"
 )
 
@@ -21,11 +21,7 @@ func inspectHostNetHygiene(ctx context.Context) NetHygieneReport {
 	runReadOnly := func(args ...string) (string, error) {
 		qCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 		defer cancel()
-		cmd := exec.CommandContext(qCtx, "netsh", args...)
-		cmd.SysProcAttr = &syscall.SysProcAttr{
-			CreationFlags: CREATE_NO_WINDOW,
-			HideWindow:    true,
-		}
+		cmd := hiddenCommand(qCtx, "netsh", args...)
 		out, err := cmd.CombinedOutput()
 		return string(out), err
 	}

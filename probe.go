@@ -77,6 +77,10 @@ func IsGitHubHost(target string) bool {
 // reply, bypassing SSH tunnels completely) against non-GitHub targets (e.g. 20.120.56.11:443, 1.1.1.1:443).
 // Enforces the hard WAF safety guard rejecting any GitHub hostname.
 func MeasureUnderlayBaseline(ctx context.Context, targets []string, timeout time.Duration) (time.Duration, string, error) {
+	return measureUnderlayBaseline(ctx, targets, timeout, guardedSystemDial)
+}
+
+func measureUnderlayBaseline(ctx context.Context, targets []string, timeout time.Duration, dial publicDialFunc) (time.Duration, string, error) {
 	if len(targets) == 0 {
 		targets = []string{"1.1.1.1:443", "20.120.56.11:443"}
 	}
@@ -94,7 +98,7 @@ func MeasureUnderlayBaseline(ctx context.Context, targets []string, timeout time
 		if err := ctx.Err(); err != nil {
 			return 0, "", err
 		}
-		rtt, err := probeDirectTLS(ctx, target, timeout)
+		rtt, _, err := probeDirectTLSWithDial(ctx, target, timeout, dial)
 		if err == nil {
 			return rtt, target, nil
 		}
@@ -106,7 +110,7 @@ func MeasureUnderlayBaseline(ctx context.Context, targets []string, timeout time
 	return 0, "", lastErr
 }
 
-// TLSProbeOutcome distinguishes verified TLS record types from invalid/middlebox replies.
+// TLSProbeOutcome classifies diagnostic TLS record headers.
 type TLSProbeOutcome string
 
 const (
@@ -135,28 +139,33 @@ func validateTLSRecordHeader(hdr [5]byte) (TLSProbeOutcome, error) {
 	return outcome, nil
 }
 
-func readAndValidateTLSRecord(conn net.Conn) (TLSProbeOutcome, error) {
+type TLSProbeEvidence struct {
+	Outcome                                        TLSProbeOutcome
+	HeaderObserved, TLSAuthenticated, ServiceReady bool
+}
+
+func readTLSProbeEvidence(conn net.Conn) (TLSProbeEvidence, error) {
 	var hdr [5]byte
 	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
-		return TLSProbeInvalid, err
+		return TLSProbeEvidence{Outcome: TLSProbeInvalid}, err
 	}
-	return validateTLSRecordHeader(hdr)
+	outcome, err := validateTLSRecordHeader(hdr)
+	return TLSProbeEvidence{Outcome: outcome, HeaderObserved: true}, err
 }
 
-func probeDirectTLS(ctx context.Context, targetAddr string, timeout time.Duration) (time.Duration, error) {
-	rtt, _, err := probeDirectTLSWithOutcome(ctx, targetAddr, timeout)
-	return rtt, err
+func readAndValidateTLSRecord(conn net.Conn) (TLSProbeOutcome, error) {
+	evidence, err := readTLSProbeEvidence(conn)
+	return evidence.Outcome, err
 }
 
-func probeDirectTLSWithOutcome(ctx context.Context, targetAddr string, timeout time.Duration) (time.Duration, TLSProbeOutcome, error) {
+func probeDirectTLSWithDial(ctx context.Context, targetAddr string, timeout time.Duration, dial publicDialFunc) (time.Duration, TLSProbeOutcome, error) {
 	start := time.Now()
 	deadline := start.Add(timeout)
 	if parentDL, ok := ctx.Deadline(); ok && parentDL.Before(deadline) {
 		deadline = parentDL
 	}
 	dialCtx, cancelDial := context.WithDeadline(ctx, deadline)
-	dialer := &net.Dialer{Timeout: time.Until(deadline)}
-	conn, err := dialer.DialContext(dialCtx, "tcp", targetAddr)
+	conn, err := dial(dialCtx, "tcp", targetAddr)
 	cancelDial()
 	if err != nil {
 		return 0, TLSProbeInvalid, fmt.Errorf("underlay dial %s: %w", targetAddr, err)
@@ -516,24 +525,39 @@ func WaitForTunnelReadyDetailed(
 	defer cancelBoot()
 
 	exitCaptured := make(chan ChildExitResult, 1)
+	watchCtx, stopWatch := context.WithCancel(bootCtx)
 	watcherDone := make(chan struct{})
 	go func() {
 		defer close(watcherDone)
-		if childExitCh == nil {
-			<-bootCtx.Done()
-			return
+		select {
+		case res, ok := <-childExitCh:
+			if ok {
+				exitCaptured <- res
+				cancelBoot()
+			}
+		case <-watchCtx.Done():
+		}
+	}()
+	joinWatcher := func() {
+		stopWatch()
+		<-watcherDone
+	}
+	defer joinWatcher()
+	capturedOrBuffered := func() *ChildExitResult {
+		select {
+		case res := <-exitCaptured:
+			return &res
+		default:
 		}
 		select {
-		case res := <-childExitCh:
-			exitCaptured <- res
-			cancelBoot()
-		case <-bootCtx.Done():
+		case res, ok := <-childExitCh:
+			if ok {
+				return &res
+			}
+		default:
 		}
-	}()
-	defer func() {
-		cancelBoot()
-		<-watcherDone
-	}()
+		return nil
+	}
 
 	pollTimer := time.NewTimer(pollInterval)
 	if !pollTimer.Stop() {
@@ -549,6 +573,16 @@ func WaitForTunnelReadyDetailed(
 		attempts++
 		rtt, err := probeFn(bootCtx, proxyAddr, targetAddr, probeTimeout)
 		if err == nil {
+			joinWatcher()
+			if res := capturedOrBuffered(); res != nil {
+				return BootProbeMetrics{}, res, ErrChildExitedDuringBoot
+			}
+			if err := ctx.Err(); err != nil {
+				return BootProbeMetrics{}, nil, err
+			}
+			if err := bootCtx.Err(); err != nil {
+				return BootProbeMetrics{}, nil, fmt.Errorf("boot readiness timeout after %s: %w", bootTimeout, err)
+			}
 			now := time.Now()
 			if portOpenAt.IsZero() {
 				portOpenAt = now.Add(-rtt)
@@ -574,10 +608,9 @@ func WaitForTunnelReadyDetailed(
 		case res := <-exitCaptured:
 			return BootProbeMetrics{}, &res, ErrChildExitedDuringBoot
 		case <-bootCtx.Done():
-			select {
-			case res := <-exitCaptured:
-				return BootProbeMetrics{}, &res, ErrChildExitedDuringBoot
-			default:
+			joinWatcher()
+			if res := capturedOrBuffered(); res != nil {
+				return BootProbeMetrics{}, res, ErrChildExitedDuringBoot
 			}
 			if ctx.Err() != nil {
 				return BootProbeMetrics{}, nil, ctx.Err()

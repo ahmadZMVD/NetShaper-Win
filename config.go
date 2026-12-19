@@ -4,6 +4,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -46,7 +47,7 @@ const (
 	DefaultStalledHandshakeMaxDownBytes = 128               // sockets with <=128B downstream (e.g. 0B zombies, 2B/13B SOCKS5 stalls) reap fast
 	DefaultPressureThresholdPct         = 75                // activate pressure reaping at >=75% slot utilization or QueuedConns>0
 	DefaultHalfCloseDrainTimeout        = 15 * time.Second  // progress-resetting bounded drain after FIN
-	DefaultTCPKeepAlivePeriod           = 8 * time.Second   // strictly < 15s aggressive CG-NAT silent idle drop
+	DefaultTCPKeepAlivePeriod           = 14 * time.Second  // strictly < 15s aggressive CG-NAT silent idle drop
 	DefaultStopTimeout                  = 10 * time.Second
 	DefaultDegradedRTTThreshold         = 4000 * time.Millisecond
 	DefaultBreakerThreshold             = 5
@@ -57,7 +58,7 @@ const (
 	DefaultSemaphoreWaitTimeout         = 25 * time.Second // strictly > StreamingPressureIdleTimeout (20s) so queued requests never starve behind saturated slots
 	DefaultDialPaceInterval             = 0                // loopback ssh -D CHANNEL_OPEN emits 0 outer WAN TCP SYNs; 0ms avoids Windows timer HoL serialization (pacedDialUpstream stays active when >0)
 	DefaultSummaryLogInterval           = 60 * time.Second
-	DefaultSSHAliveInterval             = 10 // strictly < 15s CG-NAT idle drop (dead-tunnel detection in 30s)
+	DefaultSSHAliveInterval             = 14 // strictly < 15s CG-NAT idle drop (dead-tunnel detection in 42s)
 	DefaultSSHAliveCountMax             = 3
 	DefaultSSHConnectTimeout            = 15
 
@@ -154,8 +155,43 @@ const (
 	DefaultProbeErrorDecayFloor  = 0.005
 )
 
+const (
+	overrideManagedTransport uint16 = 1 << iota
+	overrideCompatTLS
+	overrideResolverPool
+	overrideDoHEndpoints
+	overrideFlowAdapt
+	overrideHealthConfirm
+	overrideRegionScore
+	overridePaceUpload
+	overrideDiagnosticDetail
+)
+
+var transportOverrides = map[string]uint16{
+	"managed-transport": overrideManagedTransport,
+	"compat-tls":        overrideCompatTLS,
+	"resolver-pool":     overrideResolverPool,
+	"doh-endpoints":     overrideDoHEndpoints,
+	"flow-adapt":        overrideFlowAdapt,
+	"health-confirm":    overrideHealthConfirm,
+	"region-score":      overrideRegionScore,
+	"pace-upload":       overridePaceUpload,
+	"diagnostic-detail": overrideDiagnosticDetail,
+}
+
 // Config holds all runtime parameters for NetShaper v6.4.
 type Config struct {
+	explicitTransportFlags       uint16
+	FlowAdapt                    bool
+	PaceUpload                   bool
+	HealthConfirm                bool
+	RegionScore                  bool
+	DiagnosticDetail             bool
+	ManagedTransport             bool
+	CompatTLS                    bool
+	childProxyEnv                []string
+	ResolverPool                 bool
+	DoHEndpoints                 string
 	CodespaceName                string
 	LocalHost                    string
 	LocalPort                    uint16
@@ -248,6 +284,8 @@ type Config struct {
 	HandoverMonitorEnabled       bool
 	GitHubMaxCallsPer5Min        int
 	GitHubMaxCallsPerHour        int
+	explicit5Min                 bool
+	explicitHour                 bool
 	GitHubRecoveryReserve5Min    int
 	GitHubRecoveryReserve1Hour   int
 	GitHubMinCallSpacing         time.Duration
@@ -395,11 +433,14 @@ func envOrUint16(key string, fallback uint16) uint16 {
 	return fallback
 }
 
+func envPositiveInt(key string) (int, bool) {
+	n, err := strconv.Atoi(strings.TrimSpace(os.Getenv(key)))
+	return n, err == nil && n > 0
+}
+
 func envOrInt(key string, fallback int) int {
-	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			return n
-		}
+	if value, explicit := envPositiveInt(key); explicit {
+		return value
 	}
 	return fallback
 }
@@ -453,6 +494,8 @@ func envOrBool(key string, fallback bool) bool {
 func ParseConfig(args []string) (Config, error) {
 	cfg := DefaultConfig()
 	fs := flag.NewFlagSet("NetShaper", flag.ContinueOnError)
+	// The standard diagnostics echo invalid values and environment-derived defaults.
+	fs.SetOutput(io.Discard)
 
 	localPort := uint(envOrUint16("NETSHAPER_LOCAL_PORT", cfg.LocalPort))
 	ghPort := uint(envOrUint16("NETSHAPER_GH_PORT", cfg.GHPort))
@@ -470,7 +513,7 @@ func ParseConfig(args []string) (Config, error) {
 	fs.IntVar(&cfg.PMTU576CopyBufSize, "pmtu576-copy-buffer-bytes", envOrInt("NETSHAPER_PMTU576_COPY_BUFFER_BYTES", cfg.PMTU576CopyBufSize), "Adaptive copy buffer size in bytes when PMTU=576 relay VIP is detected (default 8192)")
 	fs.DurationVar(&cfg.SemaphoreWaitTimeout, "semaphore-wait", envOrNonNegDuration("NETSHAPER_SEMAPHORE_WAIT", cfg.SemaphoreWaitTimeout), "Max time a client connection queues for an upstream slot before rejection (default 25s, strictly > streaming-pressure-idle-timeout)")
 	fs.DurationVar(&cfg.DialPaceInterval, "dial-pace-interval", envOrNonNegDuration("NETSHAPER_DIAL_PACE_INTERVAL", cfg.DialPaceInterval), "Minimum serialized spacing between consecutive upstream dials to ssh -D (default 0; loopback CHANNEL_OPEN uses existing outer TCP)")
-	fs.IntVar(&cfg.SSHServerAliveInterval, "ssh-alive-interval", envOrInt("NETSHAPER_SSH_ALIVE_INTERVAL", cfg.SSHServerAliveInterval), "OpenSSH ServerAliveInterval in seconds (default 10, strictly < 15s CG-NAT idle drop)")
+	fs.IntVar(&cfg.SSHServerAliveInterval, "ssh-alive-interval", envOrInt("NETSHAPER_SSH_ALIVE_INTERVAL", cfg.SSHServerAliveInterval), "OpenSSH ServerAliveInterval in seconds (default 14, strictly < 15s CG-NAT idle drop)")
 	fs.IntVar(&cfg.SSHServerAliveCountMax, "ssh-alive-count-max", envOrInt("NETSHAPER_SSH_ALIVE_COUNT_MAX", cfg.SSHServerAliveCountMax), "OpenSSH ServerAliveCountMax missed keepalives before disconnect (default 3)")
 	fs.IntVar(&cfg.SSHConnectTimeout, "ssh-connect-timeout", envOrInt("NETSHAPER_SSH_CONNECT_TIMEOUT", cfg.SSHConnectTimeout), "OpenSSH ConnectTimeout in seconds passed to 'gh codespace ssh'")
 	fs.DurationVar(&cfg.ProbeInterval, "probe-interval", envOrDuration("NETSHAPER_PROBE_INTERVAL", cfg.ProbeInterval), "Periodic E2E SOCKS5 health probe interval when healthy")
@@ -486,7 +529,7 @@ func ParseConfig(args []string) (Config, error) {
 	fs.IntVar(&cfg.StalledHandshakeMaxDownBytes, "stalled-handshake-max-down-bytes", envOrNonNegInt("NETSHAPER_STALLED_HANDSHAKE_MAX_DOWN_BYTES", cfg.StalledHandshakeMaxDownBytes), "Downstream byte ceiling classifying stalled handshakes for aggressive reaping (default 128)")
 	fs.IntVar(&cfg.PressureThresholdPct, "pressure-threshold-pct", envOrInt("NETSHAPER_PRESSURE_THRESHOLD_PCT", cfg.PressureThresholdPct), "Active slot percentage threshold that activates pressure idle reaping (default 75)")
 	fs.DurationVar(&cfg.HalfCloseDrainTimeout, "half-close-timeout", envOrDuration("NETSHAPER_HALF_CLOSE_TIMEOUT", cfg.HalfCloseDrainTimeout), "Progress-resetting reverse-stream drain watchdog after TCP half-close (FIN)")
-	fs.DurationVar(&cfg.TCPKeepAlivePeriod, "tcp-keepalive", envOrDuration("NETSHAPER_TCP_KEEPALIVE", cfg.TCPKeepAlivePeriod), "TCP keepalive period (default 8s, strictly below 15s CG-NAT silent idle drop)")
+	fs.DurationVar(&cfg.TCPKeepAlivePeriod, "tcp-keepalive", envOrDuration("NETSHAPER_TCP_KEEPALIVE", cfg.TCPKeepAlivePeriod), "TCP keepalive period (default 14s, strictly below 15s CG-NAT silent idle drop)")
 	fs.DurationVar(&cfg.StopTimeout, "stop-timeout", envOrDuration("NETSHAPER_STOP_TIMEOUT", cfg.StopTimeout), "Bounded timeout for 'gh codespace stop' on shutdown")
 	fs.BoolVar(&cfg.StopOnExit, "stop-on-exit", envOrBool("NETSHAPER_STOP_ON_EXIT", cfg.StopOnExit), "Run 'gh codespace stop' on program shutdown (skipped automatically if no tunnel ever reached HEALTHY)")
 	fs.DurationVar(&cfg.DegradedRTTThreshold, "degraded-rtt", envOrDuration("NETSHAPER_DEGRADED_RTT", cfg.DegradedRTTThreshold), "SOCKS5 probe RTT above which tunnel is marked DEGRADED")
@@ -523,20 +566,67 @@ func ParseConfig(args []string) (Config, error) {
 	fs.BoolVar(&cfg.PreflightNetHygiene, "preflight-net-hygiene", envOrBool("NETSHAPER_PREFLIGHT_NET_HYGIENE", cfg.PreflightNetHygiene), "Run read-only Windows Firewall & TCP stack diagnostic preflight on startup")
 	fs.StringVar(&cfg.LogFile, "log-file", envOrString("NETSHAPER_LOG_FILE", cfg.LogFile), "Append-only persistent supervisor telemetry log file path")
 	fs.StringVar(&cfg.MetricsFile, "metrics-file", envOrString("NETSHAPER_METRICS_FILE", cfg.MetricsFile), "Orthogonal structured NDJSON data-plane/pool metrics stream path")
+	fs.BoolVar(&cfg.ManagedTransport, "managed-transport", envOrBool("NETSHAPER_MANAGED_TRANSPORT", true), "Route gh API and relay CONNECT through its local managed transport")
+	fs.BoolVar(&cfg.ManagedTransport, "gh-proxy-bridge", envOrBool("NETSHAPER_MANAGED_TRANSPORT", true), "Alias for managed-transport")
+	fs.BoolVar(&cfg.PaceUpload, "pace-upload", envOrBool("NETSHAPER_PACE_UPLOAD", false), "Pace uploads on a congested worker")
+	fs.BoolVar(&cfg.DiagnosticDetail, "diagnostic-detail", envOrBool("NETSHAPER_DIAGNOSTIC_DETAIL", false), "Include allowlisted managed transport counters in periodic telemetry")
+	fs.BoolVar(&cfg.RegionScore, "region-score", envOrBool("NETSHAPER_REGION_SCORE", false), "Score equivalent managed endpoints for new sessions")
+	fs.BoolVar(&cfg.HealthConfirm, "health-confirm", envOrBool("NETSHAPER_HEALTH_CONFIRM", false), "Require independent dead-peer confirmation before soft eviction")
+	fs.BoolVar(&cfg.FlowAdapt, "flow-adapt", envOrBool("NETSHAPER_FLOW_ADAPT", false), "Adapt the managed physical flow budget under congestion")
+	fs.BoolVar(&cfg.CompatTLS, "compat-tls", envOrBool("NETSHAPER_COMPAT_TLS", false), "Enable managed TLS record-header compatibility")
+	fs.BoolVar(&cfg.ResolverPool, "resolver-pool", envOrBool("NETSHAPER_RESOLVER_POOL", false), "Use the managed IP DNS-over-HTTPS resolver pool")
+	fs.StringVar(&cfg.DoHEndpoints, "doh-endpoints", envOrString("NETSHAPER_DOH_ENDPOINTS", ""), "Comma-separated public DoH IP addresses, each optionally followed by =TLS-name")
+
 	fs.BoolVar(&cfg.Headless, "headless", envOrBool("NETSHAPER_HEADLESS", false), "Run in legacy headless CLI mode instead of the native Windows 11 UI")
 
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fs.VisitAll(func(f *flag.Flag) { fmt.Fprintf(os.Stderr, "  --%s\t%s\n", f.Name, f.Usage) })
+		}
 		return cfg, err
 	}
 	if strings.TrimSpace(os.Getenv("NETSHAPER_CODESPACE")) != "" {
 		cfg.CodespaceExplicit = true
 	}
+	_, cfg.explicit5Min = envPositiveInt("NETSHAPER_GH_MAX_CALLS_5M")
+	_, cfg.explicitHour = envPositiveInt("NETSHAPER_GH_MAX_CALLS_HOUR")
+	_, resolverExplicit := strconv.ParseBool(strings.TrimSpace(os.Getenv("NETSHAPER_RESOLVER_POOL")))
+	_, compatExplicit := strconv.ParseBool(strings.TrimSpace(os.Getenv("NETSHAPER_COMPAT_TLS")))
+	resolverProvided, compatProvided := resolverExplicit == nil, compatExplicit == nil
+	for name, bit := range transportOverrides {
+		key := "NETSHAPER_" + strings.ToUpper(strings.ReplaceAll(name, "-", "_"))
+		value := strings.TrimSpace(os.Getenv(key))
+		if _, err := strconv.ParseBool(value); err == nil || (name == "doh-endpoints" && value != "") {
+			cfg.explicitTransportFlags |= bit
+		}
+	}
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "codespace" {
+		cfg.explicitTransportFlags |= transportOverrides[f.Name]
+		if f.Name == "gh-proxy-bridge" {
+			cfg.explicitTransportFlags |= overrideManagedTransport
+		}
+		switch f.Name {
+		case "codespace":
 			cfg.CodespaceExplicit = true
+		case "resolver-pool":
+			resolverProvided = true
+		case "compat-tls":
+			compatProvided = true
+		case "gh-max-calls-5m":
+			cfg.explicit5Min = true
+		case "gh-max-calls-hour":
+			cfg.explicitHour = true
 		}
 	})
 
+	if cfg.ManagedTransport {
+		if !resolverProvided {
+			cfg.ResolverPool = true
+		}
+		if !compatProvided {
+			cfg.CompatTLS = true
+		}
+	}
 	if localPort == 0 || localPort > 65535 {
 		return cfg, fmt.Errorf("invalid local-port: %d", localPort)
 	}
@@ -573,14 +663,19 @@ func (c Config) EffectiveGitHubBudgets() (int, int) {
 		max5 = DefaultGitHubMaxCallsPer5Min
 	}
 	max60 := c.GitHubMaxCallsPerHour
+	if c.PoolSize >= 3 {
+		if !c.explicit5Min && max5 == DefaultGitHubMaxCallsPer5Min {
+			max5 = DefaultGitHubMaxCallsPer5MinPool3
+		}
+		if !c.explicitHour && max60 == DefaultGitHubMaxCallsPerHour {
+			max60 = DefaultGitHubMaxCallsPerHourPool3
+		}
+	}
 	if max60 < max5 {
 		max60 = DefaultGitHubMaxCallsPerHour
 		if max60 < max5 {
 			max60 = max5
 		}
-	}
-	if c.PoolSize >= 3 && max5 == DefaultGitHubMaxCallsPer5Min && max60 == DefaultGitHubMaxCallsPerHour {
-		return DefaultGitHubMaxCallsPer5MinPool3, DefaultGitHubMaxCallsPerHourPool3
 	}
 	return max5, max60
 }
@@ -737,6 +832,12 @@ func (c Config) Validate() error {
 		if IsGitHubHost(t) {
 			return fmt.Errorf("underlay-probe-targets must NEVER contain GitHub host %q", t)
 		}
+		if _, _, err := publicDestination(t); err != nil {
+			return fmt.Errorf("underlay target rejected: %w", err)
+		}
+	}
+	if _, err := parseDoHEndpoints(c.DoHEndpoints); err != nil {
+		return err
 	}
 	return nil
 }

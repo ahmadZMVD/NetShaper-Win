@@ -68,21 +68,21 @@ func (j *WindowsJobObject) Assign(pid int) error {
 	if pid <= 0 {
 		return fmt.Errorf("invalid pid %d", pid)
 	}
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	if j.closed || j.handle == 0 {
-		return fmt.Errorf("job object already closed")
-	}
 	hProc, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(pid))
 	if err != nil {
 		return fmt.Errorf("OpenProcess(%d): %w", pid, err)
 	}
 	defer windows.CloseHandle(hProc)
+	return j.assignHandle(hProc)
+}
 
-	if err := windows.AssignProcessToJobObject(j.handle, hProc); err != nil {
-		return fmt.Errorf("AssignProcessToJobObject(%d): %w", pid, err)
+func (j *WindowsJobObject) assignHandle(process windows.Handle) error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.closed || j.handle == 0 {
+		return fmt.Errorf("job object already closed")
 	}
-	return nil
+	return windows.AssignProcessToJobObject(j.handle, process)
 }
 
 // Close closes the Job Object handle, atomically terminating every process in the job tree.

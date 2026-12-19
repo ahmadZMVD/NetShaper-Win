@@ -399,7 +399,10 @@ func TestStage1_W3A_RejectsGarbageAndPlaintextTLSProbe(t *testing.T) {
 	}
 	for i, payload := range badPayloads {
 		directAddr, stopDirect := startRawReplyServer(t, payload)
-		if _, err := probeDirectTLS(context.Background(), directAddr, 400*time.Millisecond); err == nil {
+		if _, _, err := probeDirectTLSWithDial(context.Background(), "93.184.216.34:443", 400*time.Millisecond,
+			func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, network, directAddr)
+			}); err == nil {
 			stopDirect()
 			t.Fatalf("W3-A case %d (%q) MUST be rejected by probeDirectTLS", i, payload)
 		}
@@ -421,7 +424,10 @@ func TestStage1_W3B_AcceptsValidTLSServerHelloAndAlert(t *testing.T) {
 
 	dHello, stop1 := startRawReplyServer(t, helloReply)
 	defer stop1()
-	rtt, outcome, err := probeDirectTLSWithOutcome(context.Background(), dHello, 500*time.Millisecond)
+	rtt, outcome, err := probeDirectTLSWithDial(context.Background(), "93.184.216.34:443", 500*time.Millisecond,
+		func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, network, dHello)
+		})
 	if err != nil || rtt <= 0 || outcome != TLSProbeServerHello {
 		t.Fatalf("W3-B direct ServerHello failed: rtt=%s outcome=%s err=%v", rtt, outcome, err)
 	}
@@ -450,9 +456,10 @@ func TestStage1_W3C_NonDestructiveLogRotationOnFaults(t *testing.T) {
 	}
 
 	// Fault 1: Inject OpenFile failure right after Rename(logPath -> stagingPath).
-	logger.openFileFn = func(name string, flag int, perm os.FileMode) (*os.File, error) {
+	openFault := func(name string, flag int, perm os.FileMode) (*os.File, error) {
 		return nil, errors.New("injected AV lock on reopen")
 	}
+	logger.openFileFn.Store(&openFault)
 	for i := 0; i < 15; i++ {
 		logger.Log("W3C_TEST_EVENT", map[string]any{"seq": i})
 	}
@@ -482,11 +489,12 @@ func TestStage1_W3C_NonDestructiveLogRotationOnFaults(t *testing.T) {
 	}
 
 	// Fault 2: Restore openFileFn, inject compress failure -> .stage must remain 100% intact.
-	logger.openFileFn = os.OpenFile
-	logger.compressFn = func(stagingPath, gzTmpPath string) (int64, error) {
+	logger.openFileFn.Store(nil)
+	compressFault := func(stagingPath, gzTmpPath string) (int64, error) {
 		_ = os.WriteFile(gzTmpPath, []byte("partial"), 0o644)
 		return 0, errors.New("injected disk full during gzip")
 	}
+	logger.compressFn.Store(&compressFault)
 	// Ensure active file has fresh data to rotate.
 	for i := 0; i < 15; i++ {
 		logger.Log("W3C_TEST_EVENT_2", map[string]any{"seq": i})

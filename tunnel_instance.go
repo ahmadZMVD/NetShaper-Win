@@ -12,15 +12,6 @@ import (
 	"time"
 )
 
-const attributableOutcomeWindow = 60 * time.Second
-
-type attributableOutcome struct {
-	at       time.Time
-	success  bool
-	errClass StreamErrorClass
-}
-
-// TunnelState enumerates the lifecycle states of an individual upstream tunnel worker in the v6 pool.
 type TunnelState string
 
 const (
@@ -74,10 +65,10 @@ type TunnelInstance struct {
 	totalWANBytes        atomic.Uint64
 	dialFailures         atomic.Uint64
 	restarts             atomic.Int64
-	lastWANBytes         atomic.Int64 // UnixNano
-	healthySinceNano     atomic.Int64 // UnixNano
-	lastStreamOpenedNano atomic.Int64 // UnixNano
-	lastProbeOKNano      atomic.Int64 // UnixNano
+	lastWANBytes         monotonicStamp
+	healthySinceNano     monotonicStamp
+	lastStreamOpenedNano monotonicStamp
+	lastProbeOKNano      monotonicStamp
 	consecProbeFails     atomic.Int32
 	ewmaRTTBits          atomic.Uint64
 	ewmaJitterBits       atomic.Uint64
@@ -85,6 +76,8 @@ type TunnelInstance struct {
 	prevRTTBits          atomic.Uint64
 	streamErrRateBit     atomic.Uint64
 	slowLaneDegraded     atomic.Bool
+	uplinkSaturated      atomic.Bool
+	deadPeerHold         deadPeerHold
 	draining             atomic.Bool
 	pmtu576Active        atomic.Bool
 	provisional          atomic.Bool
@@ -107,16 +100,14 @@ type TunnelInstance struct {
 	wakeSignalFn  func() <-chan struct{}
 
 	outcomesMu sync.Mutex
-	outcomes   []attributableOutcome
+	outcomes   outcomeWindow
 
 	evictCh chan string
 
-	childMu    sync.Mutex
-	job        ProcessJob
-	cmd        *exec.Cmd
-	ring       *StderrRingBuffer
-	waitDoneCh chan struct{}
-	pid        atomic.Int64
+	childMu sync.Mutex
+	owned   ownedChild
+	ring    *StderrRingBuffer
+	pid     atomic.Int64
 }
 
 // NewTunnelInstance creates a dedicated upstream tunnel worker bound to cfg.GHHost:port.
@@ -402,12 +393,14 @@ func (t *TunnelInstance) setState(next TunnelState) {
 	t.stateMu.Unlock()
 	if next == TunnelHealthy {
 		if prev != TunnelHealthy || t.healthySinceNano.Load() == 0 {
-			t.healthySinceNano.Store(time.Now().UnixNano())
+			t.deadPeerHold.reset()
+			t.healthySinceNano.Set(time.Now())
 		}
 	} else {
 		t.healthySinceNano.Store(0)
 	}
 	if next == TunnelStarting || next == TunnelDead {
+		t.uplinkSaturated.Store(false)
 		t.slowLaneDegraded.Store(false)
 		t.provisional.Store(false)
 		t.lastStreamOpenedNano.Store(0)
@@ -550,29 +543,22 @@ func (t *TunnelInstance) RecordAttributableOutcome(now time.Time, success bool, 
 			}
 		}
 	}
-	cutoff := now.Add(-attributableOutcomeWindow)
 	t.outcomesMu.Lock()
-	t.pruneOutcomesLocked(cutoff)
-	t.outcomes = append(t.outcomes, attributableOutcome{
-		at:       now,
-		success:  success,
-		errClass: errClass,
-	})
+	t.outcomes.record(now, success)
 	t.outcomesMu.Unlock()
 }
 
-func (t *TunnelInstance) pruneOutcomesLocked(cutoff time.Time) {
-	if len(t.outcomes) == 0 {
-		return
+func (t *TunnelInstance) recordOutcomeForGen(gen uint64, now time.Time, success bool, errClass StreamErrorClass) bool {
+	if t == nil || errClass == StreamErrClientCancel {
+		return false
 	}
-	n := 0
-	for _, o := range t.outcomes {
-		if !o.at.Before(cutoff) {
-			t.outcomes[n] = o
-			n++
-		}
+	t.stateMu.Lock()
+	defer t.stateMu.Unlock()
+	if t.generation.Load() != gen {
+		return false
 	}
-	t.outcomes = t.outcomes[:n]
+	t.RecordAttributableOutcome(now, success, errClass)
+	return true
 }
 
 // AttributableOutcomeCount returns the number of attributable stream outcomes recorded within the rolling 60s window.
@@ -583,14 +569,12 @@ func (t *TunnelInstance) AttributableOutcomeCount(now time.Time) int {
 	if now.IsZero() {
 		now = time.Now()
 	}
-	cutoff := now.Add(-attributableOutcomeWindow)
 	t.outcomesMu.Lock()
 	defer t.outcomesMu.Unlock()
-	t.pruneOutcomesLocked(cutoff)
-	return len(t.outcomes)
+	t.outcomes.advance(now)
+	return t.outcomes.count
 }
 
-// AttributableErrorsInWindow returns the number of attributable stream failures within the rolling 60s window.
 func (t *TunnelInstance) AttributableErrorsInWindow(now time.Time) int {
 	if t == nil {
 		return 0
@@ -598,17 +582,10 @@ func (t *TunnelInstance) AttributableErrorsInWindow(now time.Time) int {
 	if now.IsZero() {
 		now = time.Now()
 	}
-	cutoff := now.Add(-attributableOutcomeWindow)
 	t.outcomesMu.Lock()
 	defer t.outcomesMu.Unlock()
-	t.pruneOutcomesLocked(cutoff)
-	errs := 0
-	for _, o := range t.outcomes {
-		if !o.success {
-			errs++
-		}
-	}
-	return errs
+	t.outcomes.advance(now)
+	return t.outcomes.failures
 }
 
 // ResetAttributableOutcomes clears the rolling 60s attributable outcome window (on boot, gen bump, or wake).
@@ -617,7 +594,7 @@ func (t *TunnelInstance) ResetAttributableOutcomes() {
 		return
 	}
 	t.outcomesMu.Lock()
-	t.outcomes = t.outcomes[:0]
+	t.outcomes = outcomeWindow{}
 	t.outcomesMu.Unlock()
 }
 
@@ -640,8 +617,25 @@ func (t *TunnelInstance) RecordWANBytes(n uint64) {
 func (t *TunnelInstance) RecordWANBytesAt(n uint64, at time.Time) {
 	if n > 0 {
 		t.totalWANBytes.Add(n)
-		t.lastWANBytes.Store(at.UnixNano())
+		t.lastWANBytes.Set(at)
 	}
+}
+
+// RecordWANForGen ignores observations from retired connection leases.
+func (t *TunnelInstance) RecordWANForGen(gen, n uint64, now time.Time) bool {
+	if t == nil || n == 0 {
+		return false
+	}
+	t.stateMu.Lock()
+	defer t.stateMu.Unlock()
+	if t.generation.Load() != gen {
+		return false
+	}
+	t.totalWANBytes.Add(n)
+	if prior := t.lastWANBytes.Time(); prior.IsZero() || !now.Before(prior) {
+		t.lastWANBytes.Set(now)
+	}
+	return true
 }
 
 // TotalWANBytes returns the cumulative verified WAN bytes transferred through this worker.
@@ -656,29 +650,17 @@ func (t *TunnelInstance) ActiveConns() int64 {
 
 // LastWANBytesAt returns the most recent verified WAN progress timestamp on this worker.
 func (t *TunnelInstance) LastWANBytesAt() time.Time {
-	ns := t.lastWANBytes.Load()
-	if ns == 0 {
-		return time.Time{}
-	}
-	return time.Unix(0, ns)
+	return t.lastWANBytes.Time()
 }
 
 // HealthySince returns when this worker last entered TunnelHealthy (zero if not currently healthy).
 func (t *TunnelInstance) HealthySince() time.Time {
-	ns := t.healthySinceNano.Load()
-	if ns == 0 {
-		return time.Time{}
-	}
-	return time.Unix(0, ns)
+	return t.healthySinceNano.Time()
 }
 
 // LastStreamOpenedAt returns when the most recent stream slot was acquired on this worker.
 func (t *TunnelInstance) LastStreamOpenedAt() time.Time {
-	ns := t.lastStreamOpenedNano.Load()
-	if ns == 0 {
-		return time.Time{}
-	}
-	return time.Unix(0, ns)
+	return t.lastStreamOpenedNano.Time()
 }
 
 // IsActivelyFlowing reports whether this worker has live streams that saw verified WAN progress
@@ -713,7 +695,7 @@ func (t *TunnelInstance) RecordProbeSuccess(at time.Time) {
 	if at.IsZero() {
 		at = time.Now()
 	}
-	t.lastProbeOKNano.Store(at.UnixNano())
+	t.lastProbeOKNano.Set(at)
 	t.consecProbeFails.Store(0)
 	for {
 		oldBits := t.streamErrRateBit.Load()
@@ -738,11 +720,7 @@ func (t *TunnelInstance) RecordProbeFailure() {
 
 // LastProbeOKAt returns the timestamp of the most recent passing E2E probe on this worker.
 func (t *TunnelInstance) LastProbeOKAt() time.Time {
-	ns := t.lastProbeOKNano.Load()
-	if ns == 0 {
-		return time.Time{}
-	}
-	return time.Unix(0, ns)
+	return t.lastProbeOKNano.Time()
 }
 
 // ConsecProbeFails returns the current count of consecutive failing E2E probes on this worker.
@@ -848,7 +826,7 @@ func (t *TunnelInstance) TryAcquireSlotWithCap(capLimit int) bool {
 		}
 		if t.activeStreams.CompareAndSwap(cur, cur+1) {
 			t.totalRouted.Add(1)
-			t.lastStreamOpenedNano.Store(time.Now().UnixNano())
+			t.lastStreamOpenedNano.Set(time.Now())
 			return true
 		}
 	}
@@ -882,7 +860,7 @@ func (t *TunnelInstance) TryAcquireSlotForGen(capLimit int, expectedGen uint64) 
 				return false
 			}
 			t.totalRouted.Add(1)
-			t.lastStreamOpenedNano.Store(time.Now().UnixNano())
+			t.lastStreamOpenedNano.Set(time.Now())
 			return true
 		}
 	}
@@ -915,7 +893,7 @@ func (t *TunnelInstance) tryAcquireSlotForGenAllowDegraded(capLimit int, expecte
 				return false
 			}
 			t.totalRouted.Add(1)
-			t.lastStreamOpenedNano.Store(time.Now().UnixNano())
+			t.lastStreamOpenedNano.Set(time.Now())
 			return true
 		}
 	}
@@ -1485,7 +1463,6 @@ func (t *TunnelInstance) BootAndQualifyWithReservation(
 		t.ewmaJitterBits.Store(math.Float64bits(float64(qRep.JitterMS)))
 		t.slowLaneDegraded.Store(false)
 		t.pmtu576Active.Store(pmtu576)
-		t.ResetAttributableOutcomes()
 
 		t.stateMu.Lock()
 		t.lastBootMS = bootDuration.Milliseconds()
@@ -1493,6 +1470,11 @@ func (t *TunnelInstance) BootAndQualifyWithReservation(
 		t.wanRemote = wan
 		t.slowLaneSince = time.Time{}
 		t.generation.Add(1)
+		t.uplinkSaturated.Store(false)
+		t.lastWANBytes.Store(0)
+		t.lastStreamOpenedNano.Store(0)
+		t.lastProbeOKNano.Store(0)
+		t.ResetAttributableOutcomes()
 		t.activeStreams.Store(0)
 		t.stateMu.Unlock()
 		t.provisional.Store(provisionalAccept)
@@ -1520,56 +1502,50 @@ func (t *TunnelInstance) BootAndQualifyWithReservation(
 }
 
 func (t *TunnelInstance) spawnChild(ctx context.Context, workerCfg Config, res *GuardReservation) (<-chan ChildExitResult, error) {
+	ticket := holdDispatch(res)
 	job, err := t.deps.NewJob()
 	if err != nil {
-		if res != nil {
-			res.RefundPreNetwork("job_create_failed")
-		}
+		ticket.finish(0, true, "job_create_failed")
 		return nil, fmt.Errorf("tunnel %s create job: %w", t.id, err)
 	}
 	ring := NewStderrRingBuffer(DefaultStderrRingCap, t.deps.StderrEcho)
 	startTime := time.Now()
-	cmd, err := t.deps.StartChild(ctx, workerCfg, ring)
+	cmd, settle, err := startWorkerProcess(ctx, t.deps.workerBackend(), workerCfg, ring, ticket)
 	if err != nil {
 		_ = job.Close()
-		if res != nil {
-			res.RefundPreNetwork("cmd_start_failed")
-		}
+		ticket.finish(0, true, "cmd_start_failed")
 		return nil, err
 	}
-	// Exact commit point: subprocess launched via cmd.Start(); subsequent failures keep budget committed.
-	if res != nil {
-		res.Commit()
-	}
-
-	childPID := int64(0)
-	if cmd.Process != nil {
-		childPID = int64(cmd.Process.Pid)
-		if assignErr := job.Assign(cmd.Process.Pid); assignErr != nil {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-			_ = job.Close()
-			return nil, fmt.Errorf("tunnel %s assign pid %d to job: %w", t.id, cmd.Process.Pid, assignErr)
+	exitCh := make(chan ChildExitResult, 1)
+	waitDone := make(chan struct{})
+	child, err := bindOwnedChild(job, cmd.Process, t.Generation()+1, waitDone)
+	if err != nil {
+		_ = job.Close()
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		if settle != nil {
+			settle()
 		}
+		return nil, fmt.Errorf("assign owned tunnel child to job: %w", err)
+	}
+	if cmd.Process != nil {
 		if t.deps.TuneChildProcess != nil {
 			_ = t.deps.TuneChildProcess(cmd.Process.Pid)
 		}
 	}
 
-	exitCh := make(chan ChildExitResult, 1)
-	waitDone := make(chan struct{})
-
 	t.childMu.Lock()
-	t.job = job
-	t.cmd = cmd
+	t.owned = child
 	t.ring = ring
-	t.waitDoneCh = waitDone
+	t.pid.Store(int64(child.Identity().PID))
 	t.childMu.Unlock()
-	t.pid.Store(childPID)
 
 	go func() {
 		defer close(waitDone)
 		waitErr := cmd.Wait()
+		if settle != nil {
+			settle()
+		}
 		code := 0
 		if waitErr != nil {
 			var exitErr *exec.ExitError
@@ -1607,26 +1583,18 @@ func (t *TunnelInstance) DrainAndClose(drainTimeout time.Duration) {
 
 // TeardownChild atomically closes the worker's JobObject and ensures child exit completes.
 func (t *TunnelInstance) TeardownChild() {
-	t.childMu.Lock()
-	job := t.job
-	cmd := t.cmd
-	waitDone := t.waitDoneCh
-	t.job = nil
-	t.cmd = nil
-	t.waitDoneCh = nil
-	t.childMu.Unlock()
-	t.pid.Store(0)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	t.teardownChildContext(ctx)
+}
 
-	if job != nil {
-		_ = job.Close()
-	}
-	if cmd != nil && cmd.Process != nil {
-		_ = cmd.Process.Kill()
-	}
-	if waitDone != nil {
-		select {
-		case <-waitDone:
-		case <-time.After(2 * time.Second):
-		}
+func (t *TunnelInstance) teardownChildContext(ctx context.Context) {
+	t.childMu.Lock()
+	child := t.owned
+	t.owned = nil
+	t.pid.Store(0)
+	t.childMu.Unlock()
+	if child != nil {
+		_ = child.CloseOwned(ctx)
 	}
 }

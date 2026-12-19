@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"io"
 	"sync"
+	"time"
 )
 
 const DefaultStderrRingCap = 16 * 1024
@@ -10,12 +12,13 @@ const DefaultStderrRingCap = 16 * 1024
 // StderrRingBuffer is a concurrency-safe bounded circular buffer that captures trailing child stderr
 // while optionally teeing output to an echo writer (e.g., os.Stderr).
 type StderrRingBuffer struct {
-	mu   sync.Mutex
-	buf  []byte
-	cap  int
-	pos  int
-	full bool
-	echo io.Writer
+	mu             sync.Mutex
+	buf            []byte
+	cap            int
+	pos            int
+	full           bool
+	echo           io.Writer
+	lastDiagnostic time.Time
 }
 
 // NewStderrRingBuffer constructs a ring buffer retaining the most recent capBytes written.
@@ -57,10 +60,15 @@ func (r *StderrRingBuffer) Write(p []byte) (int, error) {
 		}
 	}
 	echo := r.echo
+	emit := echo != nil && bytes.IndexByte(p, '\n') >= 0 &&
+		(r.lastDiagnostic.IsZero() || time.Since(r.lastDiagnostic) >= 10*time.Second)
+	if emit {
+		r.lastDiagnostic = time.Now()
+	}
 	r.mu.Unlock()
 
-	if echo != nil {
-		_, _ = echo.Write(p)
+	if emit {
+		_, _ = io.WriteString(echo, "CHILD_OUTPUT_REDACTED\n")
 	}
 	return len(p), nil
 }

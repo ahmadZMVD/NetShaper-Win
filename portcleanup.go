@@ -1,11 +1,13 @@
 package main
 
 import (
+	"errors"
+	"fmt"
 	"strings"
 )
 
-// DefaultCleanupAllowedImages strictly whitelists only NetShaper/tunnel binaries.
-// xray.exe is NEVER included and will NEVER be terminated.
+// DefaultCleanupAllowedImages remains available to callers of the old cleanup signature.
+// Listener inspection does not derive ownership from image names.
 var DefaultCleanupAllowedImages = []string{
 	"NetShaper.exe",
 	"gh.exe",
@@ -23,7 +25,6 @@ type TCPListenerEntry struct {
 type PortInspector interface {
 	ListListeners() ([]TCPListenerEntry, error)
 	ProcessImageName(pid uint32) (string, error)
-	TerminatePID(pid uint32) error
 }
 
 // CleanupAuditRecord records every port-cleanup decision for forensic logging and testing.
@@ -32,7 +33,7 @@ type CleanupAuditRecord struct {
 	PID       uint32
 	Family    string
 	ImageName string
-	Action    string // KILLED, SKIPPED_SELF, SKIPPED_WHITELIST, SKIPPED_IMAGE_ERR, KILL_FAILED
+	Action    string // FOREIGN_OWNER or SKIPPED_SELF
 	Err       string
 }
 
@@ -44,33 +45,30 @@ func baseImageName(imagePath string) string {
 	return s
 }
 
-func isAllowedImage(imageName string, allowed []string) bool {
-	base := baseImageName(imageName)
-	if base == "" || base == "." {
-		return false
-	}
-	for _, a := range allowed {
-		if strings.EqualFold(base, a) {
-			return true
-		}
-	}
-	return false
+var ErrPortConflictForeignOwner = errors.New("PORT_CONFLICT_FOREIGN_OWNER")
+
+type PortConflictError struct {
+	Port       int
+	ForeignPID uint32
+	ImageName  string
 }
 
-// CleanTargetPorts inspects active TCP listeners and terminates ONLY exact uint16 port
-// matches belonging to whitelisted image names, explicitly excluding selfPID.
+func (e *PortConflictError) Error() string {
+	return fmt.Sprintf("%s: port=%d", ErrPortConflictForeignOwner, e.Port)
+}
+
+func (e *PortConflictError) Unwrap() error { return ErrPortConflictForeignOwner }
+
+// CleanTargetPorts inventories exactly the requested listening ports.
 func CleanTargetPorts(
 	inspector PortInspector,
 	targetPorts []uint16,
 	selfPID uint32,
-	allowedImages []string,
+	_ []string,
 	logger *EventLogger,
 ) ([]CleanupAuditRecord, error) {
 	if inspector == nil || len(targetPorts) == 0 {
 		return nil, nil
-	}
-	if len(allowedImages) == 0 {
-		allowedImages = DefaultCleanupAllowedImages
 	}
 
 	targetSet := make(map[uint16]struct{}, len(targetPorts))
@@ -96,7 +94,7 @@ func CleanTargetPorts(
 	}
 
 	seenPIDPort := make(map[uint64]struct{})
-	killedPIDs := make(map[uint32]bool)
+	var firstConflict *PortConflictError
 	var records []CleanupAuditRecord
 
 	for _, entry := range entries {
@@ -125,41 +123,27 @@ func CleanTargetPorts(
 			continue
 		}
 
-		img, imgErr := inspector.ProcessImageName(entry.PID)
-		rec.ImageName = baseImageName(img)
-		if imgErr != nil {
-			rec.Action = "SKIPPED_IMAGE_ERR"
-			rec.Err = imgErr.Error()
-			records = append(records, rec)
-			logCleanupRecord(logger, rec)
-			continue
+		rec.Action = "FOREIGN_OWNER"
+		if image, err := inspector.ProcessImageName(entry.PID); err == nil {
+			switch strings.ToLower(baseImageName(image)) {
+			case "ssh.exe":
+				rec.ImageName = "ssh.exe"
+			case "gh.exe":
+				rec.ImageName = "gh.exe"
+			case "netshaper.exe":
+				rec.ImageName = "NetShaper.exe"
+			}
 		}
-
-		if !isAllowedImage(rec.ImageName, allowedImages) {
-			rec.Action = "SKIPPED_WHITELIST"
-			records = append(records, rec)
-			logCleanupRecord(logger, rec)
-			continue
-		}
-
-		if killedPIDs[entry.PID] {
-			rec.Action = "ALREADY_KILLED"
-			records = append(records, rec)
-			logCleanupRecord(logger, rec)
-			continue
-		}
-
-		if killErr := inspector.TerminatePID(entry.PID); killErr != nil {
-			rec.Action = "KILL_FAILED"
-			rec.Err = killErr.Error()
-		} else {
-			rec.Action = "KILLED"
-			killedPIDs[entry.PID] = true
+		if firstConflict == nil {
+			firstConflict = &PortConflictError{Port: int(entry.Port), ForeignPID: entry.PID, ImageName: rec.ImageName}
 		}
 		records = append(records, rec)
 		logCleanupRecord(logger, rec)
 	}
 
+	if firstConflict != nil {
+		return records, firstConflict
+	}
 	return records, nil
 }
 

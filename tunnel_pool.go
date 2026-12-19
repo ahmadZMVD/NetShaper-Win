@@ -34,7 +34,11 @@ type UpstreamLease struct {
 	PMTU576Safe     bool
 	Generation      uint64
 	DecisionReason  string
+	RoutingProfile  string
+	RoutingMode     string
+	SelectedPolicy  string
 	PMTU576ActiveFn func() bool
+	uploadPressure  func() bool
 	release         func()
 }
 
@@ -59,6 +63,16 @@ type UpstreamSelector interface {
 	NotifyDialFailure(tunnelID string, err error)
 	NotifyDialSuccess(tunnelID string, rtt time.Duration)
 	NotifyWANBytes(tunnelID string, n uint64)
+}
+
+type generationProgressNotifier interface {
+	NotifyWANBytesForGen(string, uint64, uint64) bool
+	NotifyDialFailureForGen(string, uint64, error) bool
+}
+
+type dialFailureNotice struct {
+	generation uint64
+	err        error
 }
 
 // StreamOutcomeNotifier is an optional sub-interface implemented by *TunnelPool and type-asserted
@@ -121,8 +135,9 @@ type TunnelPool struct {
 	workers            []*TunnelInstance
 	workerByID         map[string]*TunnelInstance
 	pendingShadow      []*TunnelInstance
+	retiring           *TunnelInstance // previous shadow incumbent, kept until its leases finish
 	trackedShadowPorts map[uint16]struct{}
-	dialFailChs        map[string]chan error
+	dialFailChs        map[string]chan dialFailureNotice
 	fastProbeChs       map[string]chan struct{}
 	totalFailovers     atomic.Int64
 	slowLaneEvictions  atomic.Int64
@@ -147,7 +162,7 @@ type TunnelPool struct {
 	underlayTarget      string
 	underlaySampled     bool
 	underlayProbeRun    atomic.Uint64
-	underlayLastOKNano  atomic.Int64
+	underlayLastOK      monotonicStamp
 	underlayConsecFails atomic.Int32
 
 	hystMu              sync.RWMutex
@@ -196,14 +211,14 @@ func NewTunnelPool(
 	ports := cfg.PoolPorts()
 	workers := make([]*TunnelInstance, 0, len(ports))
 	byID := make(map[string]*TunnelInstance, len(ports))
-	failChs := make(map[string]chan error, len(ports))
+	failChs := make(map[string]chan dialFailureNotice, len(ports))
 	fastChs := make(map[string]chan struct{}, len(ports))
 	for i, port := range ports {
 		id := fmt.Sprintf("tunnel-%d", i+1)
 		w := NewTunnelInstance(id, port, cfg, deps, logger, metrics, guard)
 		workers = append(workers, w)
 		byID[id] = w
-		failChs[id] = make(chan error, 16)
+		failChs[id] = make(chan dialFailureNotice, 16)
 		fastChs[id] = make(chan struct{}, 1)
 	}
 	initBase := cfg.UnderlayBaselineMS
@@ -328,6 +343,9 @@ func (p *TunnelPool) ActivePorts() []uint16 {
 			add(ps.Port())
 		}
 	}
+	if p.retiring != nil {
+		add(p.retiring.Port())
+	}
 	for port := range p.trackedShadowPorts {
 		add(port)
 	}
@@ -434,6 +452,7 @@ func (p *TunnelPool) NotifySystemWakeAt(reason string, now time.Time) bool {
 	rCopy := reason
 	p.lastWakeReason.Store(&rCopy)
 	evNum := p.wakeEvents.Add(1)
+	p.deps.resetNetworkTransport()
 	if p.logger != nil {
 		p.logger.Log("SYSTEM_WAKE_DETECTED", map[string]any{
 			"reason":      reason,
@@ -468,10 +487,12 @@ func (p *TunnelPool) NotifyNetworkHandoverAt(oldFP, newFP string, now time.Time)
 	rCopy := "handover_network_change"
 	p.lastWakeReason.Store(&rCopy)
 	evNum := p.handoverEvents.Add(1)
+	p.deps.resetNetworkTransport()
 	if p.logger != nil {
 		p.logger.Log("NETWORK_HANDOVER_DETECTED", map[string]any{
-			"prev_fp":         oldFP,
-			"new_fp":          newFP,
+			"prev_fp":         telemetryEpoch(oldFP),
+			"new_fp":          telemetryEpoch(newFP),
+			"epoch_id":        telemetryEpoch(newFP),
 			"handover_events": evNum,
 		})
 	}
@@ -480,46 +501,6 @@ func (p *TunnelPool) NotifyNetworkHandoverAt(oldFP, newFP string, now time.Time)
 	}
 	p.broadcastWake()
 	p.signalAllFastProbes()
-}
-
-// DefaultNetworkFingerprint enumerates active non-loopback, non-link-local network interfaces and IPs
-// using read-only Go stdlib calls (0 OS mutations, 0 netsh invocations).
-func DefaultNetworkFingerprint() (string, error) {
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		return "", err
-	}
-	parts := make([]string, 0, len(ifaces))
-	for _, iface := range ifaces {
-		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
-			continue
-		}
-		addrs, aerr := iface.Addrs()
-		if aerr != nil {
-			continue
-		}
-		ips := make([]string, 0, len(addrs))
-		for _, a := range addrs {
-			var ip net.IP
-			switch v := a.(type) {
-			case *net.IPNet:
-				ip = v.IP
-			case *net.IPAddr:
-				ip = v.IP
-			}
-			if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
-				continue
-			}
-			ips = append(ips, ip.String())
-		}
-		if len(ips) == 0 {
-			continue
-		}
-		sort.Strings(ips)
-		parts = append(parts, iface.Name+"="+strings.Join(ips, ","))
-	}
-	sort.Strings(parts)
-	return strings.Join(parts, ";"), nil
 }
 
 // SetOnVMWoken registers an optional callback fired once any worker proves the Codespace VM reachable.
@@ -621,7 +602,7 @@ func (p *TunnelPool) recordUnderlaySample(d time.Duration, target string) {
 	cur := p.underlayRawMS
 	p.underlayMu.Unlock()
 	p.underlayProbeRun.Add(1)
-	p.underlayLastOKNano.Store(p.now().UnixNano())
+	p.underlayLastOK.Set(p.now())
 	p.underlayConsecFails.Store(0)
 
 	if p.metrics != nil {
@@ -1469,6 +1450,8 @@ func (p *TunnelPool) CheckSlowLaneEviction(now time.Time) int {
 					healthyWorkers++
 					rttMS := w.EWMARTTMS()
 					rho := w.Rho(baselineMS)
+					// An overlap changes routing for new leases only. Existing
+					// leases keep the incumbent until they finish.
 					if rttMS >= absFloorMS && rho > evictRatio {
 						q := w.QualityScore(baselineMS)
 						if rttMS > worstRTT || (rttMS == worstRTT && q > worstQuality) {
@@ -1511,6 +1494,13 @@ func (p *TunnelPool) CheckSlowLaneEviction(now time.Time) int {
 
 		if dualDwell >= dualSlowDwell && cooldownOK && p.deps.StartChild != nil && !p.closed.Load() {
 			if p.shadowOverlapActive.CompareAndSwap(false, true) {
+				p.mu.RLock()
+				draining := p.retiring != nil
+				p.mu.RUnlock()
+				if draining {
+					p.shadowOverlapActive.Store(false)
+					return 0
+				}
 				var res *GuardReservation
 				var deferWhy string
 				if p.guard != nil {
@@ -1579,6 +1569,16 @@ func (p *TunnelPool) CheckSlowLaneEviction(now time.Time) int {
 			continue
 		}
 		rho := w.Rho(baselineMS)
+		lastWAN := w.LastWANBytesAt()
+		liveWAN := w.ActiveConns() > 0 && freshSample(now, lastWAN, livenessWindow)
+		if liveWAN && w.EWMARTTMS() > math.Max(700, 3.5*baselineMS) {
+			w.uplinkSaturated.Store(true)
+			if healthyFastCount >= 1 {
+				w.SetSlowLaneDegraded(true)
+			}
+		} else if w.HasConsecutiveRecoveryProbes() || !freshSample(now, lastWAN, stallWindow) {
+			w.uplinkSaturated.Store(false)
+		}
 		if rho > evictRatio {
 			rttMS := w.EWMARTTMS()
 			errRate := w.StreamErrorRate()
@@ -1635,10 +1635,10 @@ func (p *TunnelPool) CheckSlowLaneEviction(now time.Time) int {
 					}
 				}
 				probeCorroboratedAlive := w.HasFreshProbeOK(now, probeInterval)
-				shieldActive := shieldEnabled && st == TunnelHealthy && (flowing || thinkingPause || (w.ActiveConns() > 0 && !blackholed && probeCorroboratedAlive))
-				stickyProtected := profile == "sticky" && st == TunnelHealthy
+				shieldActive := shieldEnabled && (flowing || thinkingPause || (w.ActiveConns() > 0 && !blackholed && probeCorroboratedAlive))
+				stickyProtected := profile == "sticky" && (st == TunnelHealthy || p.loadStickyAnchor().ID == w.ID() || liveWAN)
 
-				if !blackholed && (shieldActive || stickyProtected) {
+				if liveWAN || !blackholed && (shieldActive || stickyProtected) {
 					if w.MarkSoftDrainLogged() {
 						if p.logger != nil {
 							p.logger.Log("WORKER_SLOW_LANE_SOFT_DRAIN", map[string]any{
@@ -1668,7 +1668,7 @@ func (p *TunnelPool) CheckSlowLaneEviction(now time.Time) int {
 					continue
 				}
 
-				if elapsed < evictWindow && !blackholed {
+				if p.cfg.HealthConfirm || elapsed < evictWindow && !blackholed {
 					continue
 				}
 
@@ -1681,7 +1681,7 @@ func (p *TunnelPool) CheckSlowLaneEviction(now time.Time) int {
 				// Stage 2 (Destructive Reroll): atomically reserve GitHubGuard recovery slot BEFORE
 				// draining or tearing down w (zero TOCTOU 0-worker blackout).
 				if evicted == 0 && !w.IsEvictionTriggered() {
-					// Stage 3: Single-Concurrent-Eviction Cap at PoolSize >= 3 — keep >= 2 workers online
+					// Stage 3: Single-Concurrent-Eviction Cap at PoolSize >= 3 â€” keep >= 2 workers online
 					// and serialize destructive replacements to at most 1 in-flight unless blackholed.
 					if len(workers) >= 3 && !blackholed {
 						inFlight := 0
@@ -1874,6 +1874,11 @@ func (p *TunnelPool) runShadowOverlapReplacement(
 	p.mu.Lock()
 	p.trackedShadowPorts[shadowPort] = struct{}{}
 	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		delete(p.trackedShadowPorts, shadowPort)
+		p.mu.Unlock()
+	}()
 
 	shadow := NewTunnelInstance(worst.ID(), shadowPort, p.cfg, p.deps, p.logger, p.metrics, p.guard)
 	shadow.generation.Store(worst.Generation())
@@ -1950,12 +1955,15 @@ func (p *TunnelPool) runShadowOverlapReplacement(
 	shadow.childMu.Unlock()
 
 	p.mu.Lock()
-	if p.closed.Load() || shadowCtx.Err() != nil || worstIdx < 0 || worstIdx >= len(p.workers) || p.workers[worstIdx] != worst {
+	if p.closed.Load() || shadowCtx.Err() != nil || worstIdx < 0 || worstIdx >= len(p.workers) || p.workers[worstIdx] != worst ||
+		p.retiring != nil {
 		p.mu.Unlock()
 		shadow.DrainAndClose(0)
 		_, _ = CleanTargetPorts(p.deps.PortInspector, []uint16{shadowPort}, uint32(os.Getpid()), DefaultCleanupAllowedImages, p.logger)
 		return
 	}
+	worst.draining.Store(true)
+	p.retiring = worst
 	p.workers[worstIdx] = shadow
 	p.workerByID[worst.ID()] = shadow
 	started := p.started.Load()
@@ -1964,7 +1972,6 @@ func (p *TunnelPool) runShadowOverlapReplacement(
 		prevPending = p.pendingShadow[worstIdx]
 		p.pendingShadow[worstIdx] = shadow
 	}
-	p.trackedShadowPorts[shadowPort] = struct{}{}
 	p.mu.Unlock()
 	if prevPending != nil && prevPending != shadow {
 		p.shadowWG.Add(1)
@@ -2006,18 +2013,39 @@ func (p *TunnelPool) runShadowOverlapReplacement(
 	if started {
 		worst.TriggerEviction("shadow_promoted")
 	} else {
-		p.shadowWG.Add(1)
-		go func(oldW *TunnelInstance) {
-			defer p.shadowWG.Done()
-			drainGrace := p.cfg.SlowLaneDrainGrace
-			if drainGrace <= 0 {
-				drainGrace = DefaultSlowLaneDrainGrace
-			}
-			oldW.DrainAndClose(drainGrace)
-			_, _ = CleanTargetPorts(p.deps.PortInspector, []uint16{oldW.Port()}, uint32(os.Getpid()), DefaultCleanupAllowedImages, p.logger)
-		}(worst)
+		p.drainReplacedWorker(worst)
 	}
 	p.publishSnapshot()
+}
+
+// A qualified overlap can make progress without interrupting a live upload.
+// Keep at most one extra child. Pool cancellation always interrupts the wait.
+func (p *TunnelPool) drainReplacedWorker(old *TunnelInstance) {
+	p.shadowCancelMu.Lock()
+	done := p.poolCtx.Done()
+	p.shadowCancelMu.Unlock()
+	p.shadowWG.Add(1)
+	go func() {
+		defer p.shadowWG.Done()
+		old.setState(TunnelDraining)
+		ticker := time.NewTicker(15 * time.Millisecond)
+		defer ticker.Stop()
+	drain:
+		for old.ActiveConns() > 0 {
+			select {
+			case <-done:
+				break drain
+			case <-ticker.C:
+			}
+		}
+		old.DrainAndClose(0)
+		_, _ = CleanTargetPorts(p.deps.PortInspector, []uint16{old.Port()}, uint32(os.Getpid()), DefaultCleanupAllowedImages, p.logger)
+		p.mu.Lock()
+		if p.retiring == old {
+			p.retiring = nil
+		}
+		p.mu.Unlock()
+	}()
 }
 
 // PeerFastMedianMS returns the median EWMA RTT across healthy non-slow-lane peer workers excluding excludeID.
@@ -2048,11 +2076,15 @@ func (p *TunnelPool) PeerFastMedianMS(excludeID string) float64 {
 
 // HealthyCount returns the number of workers currently in TunnelHealthy state.
 func (p *TunnelPool) HealthyCount() int {
+	return p.healthyPeersExcluding("")
+}
+
+func (p *TunnelPool) healthyPeersExcluding(id string) int {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	n := 0
 	for _, w := range p.workers {
-		if w.State() == TunnelHealthy {
+		if w != nil && w.ID() != id && w.State() == TunnelHealthy && (id == "" || !w.draining.Load()) {
 			n++
 		}
 	}
@@ -2065,7 +2097,7 @@ func (p *TunnelPool) HealthyCount() int {
 //   - When >= 2 fast workers are balanced, distributes across <= PerTunnelMaxConns (default 32) to halve TCP HoL stall radius.
 //   - When any peer is starting/draining/dead/degraded/SlowLaneDegraded, surviving healthy fast worker(s)
 //     burst smoothly up to MaxActiveConns (default 64 SSH channels over 1 outer WAN TCP socket, zero no_healthy_tunnel cliff).
-func (p *TunnelPool) AcquireEndpoint(ctx context.Context) (UpstreamLease, error) {
+func (p *TunnelPool) AcquireEndpoint(ctx context.Context) (chosen UpstreamLease, resultErr error) {
 	if err := ctx.Err(); err != nil {
 		return UpstreamLease{}, err
 	}
@@ -2115,9 +2147,21 @@ func (p *TunnelPool) AcquireEndpoint(ctx context.Context) (UpstreamLease, error)
 
 	mode, primaryID := p.RoutingMode()
 	profile := p.RoutingProfile()
+	policy := "ordered"
+	defer func() {
+		if resultErr == nil {
+			chosen.RoutingProfile = profile
+			chosen.RoutingMode = mode
+			chosen.SelectedPolicy = policy
+			if chosen.DecisionReason == "capacity_spill" {
+				chosen.SelectedPolicy = "spill"
+			}
+		}
+	}()
 
 	// Sticky profile: atomic stickyAnchor (ID, Gen, Reason) is the single source of truth.
 	if profile == "sticky" && len(healthyFast) > 0 {
+		policy = "anchor"
 		cur := p.loadStickyAnchor()
 		var anchorW *TunnelInstance
 		if cur.ID != "" {
@@ -2292,6 +2336,7 @@ func (p *TunnelPool) AcquireEndpoint(ctx context.Context) (UpstreamLease, error)
 
 	if mode == "primary_preferred" && primaryID != "" && len(order) >= 2 {
 		decisionReason = "primary_preferred"
+		policy = "primary"
 		// Place promoted Primary first, then order remaining candidates by RoutingScore.
 		sort.SliceStable(order, func(i, j int) bool {
 			if order[i].ID() == primaryID {
@@ -2303,6 +2348,7 @@ func (p *TunnelPool) AcquireEndpoint(ctx context.Context) (UpstreamLease, error)
 			return order[i].RoutingScore() < order[j].RoutingScore()
 		})
 	} else if len(order) > 2 {
+		policy = "p2c"
 		// Power-of-Two-Choices for >2 balanced fast workers with single-snapshot score stability
 		// and lossless permutation swaps so every candidate worker stays in `order` exactly once.
 		scores := make([]float64, len(order))
@@ -2414,7 +2460,7 @@ func (p *TunnelPool) AcquireEndpoint(ctx context.Context) (UpstreamLease, error)
 }
 
 func makeLease(w *TunnelInstance, gen uint64, reason string) UpstreamLease {
-	return UpstreamLease{
+	lease := UpstreamLease{
 		TunnelID:        w.ID(),
 		Addr:            w.Addr(),
 		PMTU576Safe:     w.PMTU576Active(),
@@ -2425,6 +2471,12 @@ func makeLease(w *TunnelInstance, gen uint64, reason string) UpstreamLease {
 			w.ReleaseSlotForGen(gen)
 		},
 	}
+	if w.cfg.PaceUpload {
+		lease.uploadPressure = func() bool {
+			return w.Generation() == gen && w.uplinkSaturated.Load()
+		}
+	}
+	return lease
 }
 
 // tryAcquireFromOrderForGen scans `order` in preference order for a generation-verified slot under capLimit.
@@ -2485,22 +2537,31 @@ func tryAcquireFromOrderForGen(order []*TunnelInstance, capLimit int, allowDegra
 // NotifyDialFailure feeds loopback dial failures directly to the owning worker's supervision loop
 // and immediately updates its live stream error rate without waiting for the 25s probe cadence.
 func (p *TunnelPool) NotifyDialFailure(tunnelID string, err error) {
+	if w := p.workerForID(tunnelID); w != nil {
+		p.NotifyDialFailureForGen(tunnelID, w.Generation(), err)
+	}
+}
+
+func (p *TunnelPool) NotifyDialFailureForGen(tunnelID string, gen uint64, err error) bool {
 	w := p.workerForID(tunnelID)
 	if w == nil {
-		return
+		return false
 	}
-	w.dialFailures.Add(1)
 	errClass := StreamErrSOCKSConnect
 	if isConnRefused(err) {
 		errClass = StreamErrLoopbackRefuse
 	}
-	w.RecordAttributableOutcome(p.now(), false, errClass)
-	if ch, ok := p.dialFailChs[tunnelID]; ok {
+	if !w.recordOutcomeForGen(gen, p.now(), false, errClass) {
+		return false
+	}
+	w.dialFailures.Add(1)
+	if ch := p.dialFailChs[tunnelID]; ch != nil {
 		select {
-		case ch <- err:
+		case ch <- dialFailureNotice{generation: gen, err: err}:
 		default:
 		}
 	}
+	return true
 }
 
 // NotifyDialSuccess is a safe no-op: local loopback tcp.Dial success does not prove E2E tunnel
@@ -2510,8 +2571,13 @@ func (p *TunnelPool) NotifyDialSuccess(_ string, _ time.Duration) {}
 // NotifyWANBytes marks verified downstream WAN progress on the owning worker.
 func (p *TunnelPool) NotifyWANBytes(tunnelID string, n uint64) {
 	if w := p.workerForID(tunnelID); w != nil {
-		w.RecordWANBytes(n)
+		w.RecordWANForGen(w.Generation(), n, p.now())
 	}
+}
+
+func (p *TunnelPool) NotifyWANBytesForGen(tunnelID string, gen, n uint64) bool {
+	w := p.workerForID(tunnelID)
+	return w != nil && w.RecordWANForGen(gen, n, p.now())
 }
 
 // NotifyStreamOutcome implements StreamOutcomeNotifier, attributing verified E2E stream completions
@@ -2522,11 +2588,10 @@ func (p *TunnelPool) NotifyStreamOutcome(tunnelID string, gen uint64, success bo
 		return
 	}
 	w := p.workerForID(tunnelID)
-	if w == nil || w.Generation() != gen {
+	now := p.now()
+	if w == nil || !w.recordOutcomeForGen(gen, now, success, errClass) {
 		return
 	}
-	now := p.now()
-	w.RecordAttributableOutcome(now, success, errClass)
 	w.maybeEnableDynamicPMTU576At(now, p.UnderlayBaselineMS())
 }
 
@@ -2707,47 +2772,28 @@ func (p *TunnelPool) runNetworkHandoverMonitor(ctx context.Context) {
 	if committedFP == "" {
 		p.networkOffline.Store(true)
 	}
-	var pendingFP string
-	var pendingSince time.Time
-	hasPending := false
+	tracker := networkEpochTracker{initialized: true, current: committedFP, debounce: debounce}
 
 	evalFP := func(now time.Time) {
 		curFP, ferr := fpFn()
 		if ferr != nil {
 			return
 		}
-		if curFP == committedFP {
-			hasPending = false
-			pendingFP = ""
-			pendingSince = time.Time{}
+		oldFP := tracker.current
+		if !tracker.Observe(curFP, now) {
 			return
 		}
-		if !hasPending || curFP != pendingFP {
-			hasPending = true
-			pendingFP = curFP
-			pendingSince = now
-			if debounce > 0 {
-				return
-			}
-		}
-		if now.Sub(pendingSince) < debounce {
-			return
-		}
-		oldFP := committedFP
-		committedFP = curFP
-		hasPending = false
-		pendingFP = ""
-		pendingSince = time.Time{}
 
 		if curFP == "" {
+			p.deps.resetNetworkTransport()
 			p.networkOffline.Store(true)
 			if p.logger != nil {
-				p.logger.Log("NETWORK_OFFLINE_DETECTED", map[string]any{"prev_fp": oldFP})
+				p.logger.Log("NETWORK_OFFLINE_DETECTED", map[string]any{"prev_fp": telemetryEpoch(oldFP)})
 			}
 		} else if oldFP == "" {
 			p.networkOffline.Store(false)
 			if p.logger != nil {
-				p.logger.Log("NETWORK_ONLINE_RESTORED", map[string]any{"new_fp": curFP})
+				p.logger.Log("NETWORK_ONLINE_RESTORED", map[string]any{"new_fp": telemetryEpoch(curFP)})
 			}
 			p.NotifyNetworkHandover(oldFP, curFP)
 		} else {
@@ -2820,16 +2866,7 @@ func (p *TunnelPool) superviseWorker(ctx context.Context, workerIdx int, w *Tunn
 		if res := oldW.TakePendingEvictReservation(); res != nil && !res.IsCommitted() {
 			res.RefundPreNetwork("shadow_promoted")
 		}
-		p.shadowWG.Add(1)
-		go func() {
-			defer p.shadowWG.Done()
-			drainGrace := p.cfg.SlowLaneDrainGrace
-			if drainGrace <= 0 {
-				drainGrace = DefaultSlowLaneDrainGrace
-			}
-			oldW.DrainAndClose(drainGrace)
-			_, _ = CleanTargetPorts(p.deps.PortInspector, []uint16{oldW.Port()}, uint32(os.Getpid()), DefaultCleanupAllowedImages, p.logger)
-		}()
+		p.drainReplacedWorker(oldW)
 		w = promoted
 		attempt = 0
 		return true
@@ -2948,13 +2985,15 @@ func (p *TunnelPool) superviseWorker(ctx context.Context, workerIdx int, w *Tunn
 		p.totalFailovers.Add(1)
 		p.publishSnapshot()
 		if p.logger != nil {
+			peers := p.healthyPeersExcluding(w.ID())
 			p.logger.Log("POOL_WORKER_FAILOVER", map[string]any{
-				"tunnel_id":       w.ID(),
-				"port":            w.Port(),
-				"reason":          reason,
-				"healthy_peers":   p.HealthyCount(),
-				"worker_restarts": w.restarts.Load(),
-				"total_failovers": p.totalFailovers.Load(),
+				"tunnel_id":                    w.ID(),
+				"port":                         w.Port(),
+				"reason":                       reason,
+				"healthy_peers":                peers,
+				"healthy_peers_excluding_self": peers,
+				"worker_restarts":              w.restarts.Load(),
+				"total_failovers":              p.totalFailovers.Load(),
 			})
 		}
 		drainTimeout := 300 * time.Millisecond
@@ -3021,7 +3060,7 @@ func (p *TunnelPool) monitorSingleWorker(
 	ctx context.Context,
 	w *TunnelInstance,
 	exitCh <-chan ChildExitResult,
-	failCh <-chan error,
+	failCh <-chan dialFailureNotice,
 ) string {
 	probeInterval := p.cfg.ProbeInterval
 	if probeInterval <= 0 {
@@ -3043,6 +3082,7 @@ func (p *TunnelPool) monitorSingleWorker(
 	consecProbeFails := 0
 	consecActiveSkips := 0
 	var firstFailAt time.Time
+	servingSince := p.now()
 
 	fastProbeCh := p.fastProbeChs[w.ID()]
 	probeResCh := make(chan asyncProbeResult, 4)
@@ -3197,7 +3237,11 @@ func (p *TunnelPool) monitorSingleWorker(
 			wakeConfirmCh = nil
 			wakeConfirmTimer = nil
 			startProbeWithOpts(p.wakeProbeTimeout(), true)
-		case derr := <-failCh:
+		case notice := <-failCh:
+			if notice.generation != w.Generation() {
+				continue
+			}
+			derr := notice.err
 			consecActiveSkips = 0
 			if isConnRefused(derr) {
 				consecRefused++
@@ -3245,7 +3289,7 @@ func (p *TunnelPool) monitorSingleWorker(
 			if ctx.Err() != nil {
 				return "shutdown"
 			}
-			now := time.Now()
+			now := p.now()
 			if res.isWakeFast {
 				if res.err == nil {
 					stopWakeConfirm()
@@ -3331,8 +3375,15 @@ func (p *TunnelPool) monitorSingleWorker(
 					freshWin = p.cfg.ProbeTimeout
 				}
 				lastWAN := w.LastWANBytesAt()
-				wanRecent := !lastWAN.IsZero() && now.Sub(lastWAN) < freshWin
-				if consecProbeFails >= p.cfg.BreakerThreshold && now.Sub(firstFailAt) >= minWin && !wanRecent {
+				wanRecent := freshSample(now, lastWAN, freshWin)
+				if p.cfg.HealthConfirm {
+					if wanRecent {
+						consecProbeFails = 0
+					}
+					if w.deadPeerHold.confirm(now, servingSince, consecProbeFails, wanRecent, p.hasHealthyUnderlay(now) && p.healthyPeersExcluding(w.ID()) > 0) {
+						return "sustained_e2e_blackhole"
+					}
+				} else if consecProbeFails >= p.cfg.BreakerThreshold && now.Sub(firstFailAt) >= minWin && !wanRecent {
 					return "sustained_e2e_blackhole"
 				}
 				prevState := w.State()
@@ -3346,7 +3397,11 @@ func (p *TunnelPool) monitorSingleWorker(
 						"error":                res.err.Error(),
 					})
 				}
-				resetTimer(degradedInterval)
+				if p.cfg.HealthConfirm {
+					resetTimer(2 * time.Second)
+				} else {
+					resetTimer(degradedInterval)
+				}
 				continue
 			}
 

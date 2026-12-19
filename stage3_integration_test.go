@@ -592,14 +592,8 @@ func TestStage3_IT03_Pool3TripleDegradedShadowEscape(t *testing.T) {
 	cancel()
 	sup.executeOrderedShutdown()
 
-	termed := make(map[uint32]bool)
-	for _, pid := range inspector.TerminatedCopy() {
-		termed[pid] = true
-	}
-	for _, wantPID := range []uint32{88101, 88102, 88103, 88199} {
-		if !termed[wantPID] {
-			t.Fatalf("IT3-03 executeOrderedShutdown missed sweeping PID %d (termed=%v)", wantPID, inspector.TerminatedCopy())
-		}
+	if killed := inspector.TerminatedCopy(); len(killed) != 0 {
+		t.Fatalf("IT3-03: foreign PIDs terminated: %v", killed)
 	}
 
 	_ = logger.Close()
@@ -863,13 +857,13 @@ func TestStage3_IT05_Pool3UISnapshotBadgesAndStickySync(t *testing.T) {
 	assertStage1NoGoroutineLeak(t, baseG)
 }
 
-// IT3-06: BuildVersion=="v7.1.0" + 15 untouched protected Stage 3 UI files match
+// IT3-06: BuildVersion=="7.2.2" + 15 protected UI files including intentional v7.2.2 updates match
 // artifacts/stage3_baseline_sha256.json byte-for-byte + home.js & shell.css dynamic 3-card invariants.
 func TestStage3_IT06_FullStage1AndStage2RegressionZeroDrift(t *testing.T) {
 	baseG := runtime.NumGoroutine()
 
-	if BuildVersion != "v7.1.0" {
-		t.Fatalf("IT3-06 BuildVersion=%q, want v7.1.0", BuildVersion)
+	if BuildVersion != "7.2.2" {
+		t.Fatalf("IT3-06 BuildVersion=%q, want 7.2.2", BuildVersion)
 	}
 
 	manifestRaw, err := os.ReadFile(filepath.Join("artifacts", "stage3_baseline_sha256.json"))

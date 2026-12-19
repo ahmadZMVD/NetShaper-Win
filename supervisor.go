@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"math/rand/v2"
+	"net"
 	"os"
 	"os/exec"
 	"runtime"
@@ -22,7 +23,7 @@ import (
 var (
 	// BuildVersion and BuildCommit identify the compiled NetShaper binary in SESSION_START logs.
 	// Overridable via `-ldflags "-X main.BuildVersion=... -X main.BuildCommit=..."`.
-	BuildVersion = "v7.1.0"
+	BuildVersion = "7.2.2"
 	BuildCommit  = "dev"
 
 	ghVersionOnce sync.Once
@@ -66,7 +67,7 @@ func detectGHVersion() string {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 		defer cancel()
-		out, err := exec.CommandContext(ctx, "gh", "--version").Output()
+		out, err := hiddenCommand(ctx, "gh", "--version").Output()
 		if err != nil {
 			ghVersionText = "unknown"
 			return
@@ -255,6 +256,10 @@ func WatchStdinForQuit(r io.Reader, onQuit func()) {
 
 // SupervisorDeps allows injecting mocks for deterministic unit and chaos tests.
 type SupervisorDeps struct {
+	flowGovernor           *ConcurrencyGovernor
+	resolver               *HardenedResolver
+	resolverErr            error
+	backend                workerBackend
 	PortInspector          PortInspector
 	NewJob                 func() (ProcessJob, error)
 	StartChild             func(ctx context.Context, cfg Config, stderr io.Writer) (*exec.Cmd, error)
@@ -299,10 +304,9 @@ type Supervisor struct {
 	routingProfile atomic.Pointer[string]
 
 	childMu        sync.Mutex
-	activeJob      ProcessJob
-	activeCmd      *exec.Cmd
+	owned          ownedChild
+	childGen       atomic.Uint64
 	activeRing     *StderrRingBuffer
-	waitDoneCh     chan struct{}
 	activeChildPID atomic.Int64
 
 	poolMu        sync.Mutex
@@ -347,13 +351,14 @@ type Supervisor struct {
 
 // NewSupervisor initializes a Supervisor with production defaults for any unset dependency.
 func NewSupervisor(cfg Config, logger *EventLogger, deps SupervisorDeps) *Supervisor {
+	telemetryPrivacy.RegisterSecretLiteral(cfg.CodespaceName)
 	if deps.PortInspector == nil {
 		deps.PortInspector = NewPlatformPortInspector()
 	}
 	if deps.NewJob == nil {
 		deps.NewJob = NewProcessJob
 	}
-	startChildProvided := deps.StartChild != nil
+	startChildProvided := deps.StartChild != nil || deps.backend != nil
 	if deps.StartChild == nil {
 		deps.StartChild = defaultStartGHChild
 	}
@@ -368,8 +373,41 @@ func NewSupervisor(cfg Config, logger *EventLogger, deps SupervisorDeps) *Superv
 	}
 	// Only enable real external direct underlay probes in production (when StartChild is not mocked).
 	// Unit/chaos tests inject StartChild (and optionally UnderlayProbeFunc) and must never dial the internet.
+	if cfg.ManagedTransport && deps.flowGovernor == nil {
+		deps.flowGovernor = newManagedGovernor(cfg.PoolSize, cfg.FlowAdapt)
+	}
+	var controlDial publicDialFunc
+	if deps.flowGovernor != nil {
+		controlDial = deps.flowGovernor.dialer(flowControl, (&net.Dialer{}).DialContext)
+	}
+	if (cfg.ResolverPool || cfg.ManagedTransport) && deps.resolver == nil {
+		deps.resolver, deps.resolverErr = newConfiguredResolver(cfg.DoHEndpoints, controlDial, cfg.ResolverPool, cfg.CompatTLS)
+	}
+	if deps.flowGovernor != nil && deps.resolver != nil {
+		deps.flowGovernor.onPressure = deps.resolver.closeIdleConnections
+	}
+	if cfg.ManagedTransport && deps.backend == nil && deps.resolver != nil {
+		bridge := newLocalTransportBridge(deps.resolver, cfg.CompatTLS, nil)
+		bridge.governor = deps.flowGovernor
+		bridge.logger = logger
+		if cfg.RegionScore {
+			bridge.regions = newRegionSelector()
+		}
+		deps.backend = &bridgeChildBackend{legacy: deps.workerBackend(), bridge: bridge, native: !startChildProvided}
+	}
 	if deps.UnderlayProbeFunc == nil && !startChildProvided {
 		deps.UnderlayProbeFunc = MeasureUnderlayBaseline
+		if resolver := deps.resolver; resolver != nil {
+			deps.UnderlayProbeFunc = func(ctx context.Context, targets []string, timeout time.Duration) (time.Duration, string, error) {
+				dial := resolver.DialContext
+				if controlDial != nil {
+					dial = func(ctx context.Context, network, target string) (net.Conn, error) {
+						return resolver.dialWith(ctx, network, target, controlDial)
+					}
+				}
+				return measureUnderlayBaseline(ctx, targets, timeout, dial)
+			}
+		}
 	}
 	if deps.LookupWANRemote == nil {
 		deps.LookupWANRemote = LookupProcessWANRemote
@@ -490,6 +528,7 @@ func (s *Supervisor) NotifySystemWake(reason string) bool {
 	rCopy := reason
 	s.singleWakeReason.Store(&rCopy)
 	evNum := s.singleWakeEvents.Add(1)
+	s.deps.resetNetworkTransport()
 	if s.logger != nil {
 		s.logger.Log("SYSTEM_WAKE_DETECTED", map[string]any{
 			"reason":      reason,
@@ -522,10 +561,12 @@ func (s *Supervisor) NotifyNetworkHandover(oldFP, newFP string) {
 	rCopy := "handover_network_change"
 	s.singleWakeReason.Store(&rCopy)
 	evNum := s.singleHandoverEvents.Add(1)
+	s.deps.resetNetworkTransport()
 	if s.logger != nil {
 		s.logger.Log("NETWORK_HANDOVER_DETECTED", map[string]any{
-			"prev_fp":         oldFP,
-			"new_fp":          newFP,
+			"prev_fp":         telemetryEpoch(oldFP),
+			"new_fp":          telemetryEpoch(newFP),
+			"epoch_id":        telemetryEpoch(newFP),
 			"handover_events": evNum,
 		})
 	}
@@ -537,8 +578,11 @@ func (s *Supervisor) NotifyNetworkHandover(oldFP, newFP string) {
 }
 
 func defaultStartGHChild(_ context.Context, cfg Config, stderr io.Writer) (*exec.Cmd, error) {
-	cmd := exec.Command("gh", BuildGHSSHArgs(cfg)...)
-	ConfigureChildCmd(cmd)
+	cmd := hiddenCommand(context.Background(), "gh", BuildGHSSHArgs(cfg)...)
+	if len(cfg.childProxyEnv) != 0 {
+		cmd.Env = mergeProxyEnvironment(cmd.Environ(), cfg.childProxyEnv)
+	}
+
 	cmd.Stderr = stderr
 	if err := cmd.Start(); err != nil {
 		return nil, err
@@ -547,9 +591,9 @@ func defaultStartGHChild(_ context.Context, cfg Config, stderr io.Writer) (*exec
 }
 
 func defaultStopCodespace(ctx context.Context, cfg Config) (int, string, error) {
-	cmd := exec.CommandContext(ctx, "gh", "codespace", "stop", "-c", cfg.CodespaceName)
-	ConfigureChildCmd(cmd)
-	configureHiddenCmd(cmd)
+	cmd := hiddenCommand(ctx, "gh", "codespace", "stop", "-c", cfg.CodespaceName)
+	// Bound inherited output pipe waits even when a descendant retains a handle.
+	cmd.WaitDelay = 100 * time.Millisecond
 
 	outBuf := &boundedBuffer{max: 2048}
 	cmd.Stdout = outBuf
@@ -560,10 +604,10 @@ func defaultStopCodespace(ctx context.Context, cfg Config) (int, string, error) 
 		if jobErr == nil && job != nil {
 			_ = job.Close()
 		}
-		return -1, outBuf.String(), err
+		return -1, outBuf.String(), &preNetworkLaunchError{cause: err}
 	}
 	if jobErr == nil && job != nil {
-		_ = job.Assign(cmd.Process.Pid)
+		_, _ = assignOwnedProcess(job, cmd.Process)
 		defer job.Close()
 	}
 
@@ -782,7 +826,16 @@ func (s *Supervisor) RequestShutdown(reason string) {
 
 // Run executes the deterministic NetShaper v6.4 state machine until ctx cancels or RequestShutdown is called.
 func (s *Supervisor) Run(parentCtx context.Context) error {
+	if s.deps.resolverErr != nil {
+		s.executeOrderedShutdown()
+		return s.deps.resolverErr
+	}
+	if s.deps.resolver != nil {
+		defer s.deps.resolver.Close()
+	}
+
 	ctx, cancel := context.WithCancel(parentCtx)
+	defer s.executeOrderedShutdown()
 	s.shutdownMu.Lock()
 	s.cancelMain = cancel
 	alreadyRequested := s.shutdownReason != ""
@@ -791,6 +844,26 @@ func (s *Supervisor) Run(parentCtx context.Context) error {
 		cancel()
 	}
 	defer cancel()
+
+	if governor := s.deps.flowGovernor; governor != nil {
+		defer governor.Close()
+		if s.cfg.FlowAdapt || s.cfg.DiagnosticDetail {
+			watch, cancelWatch := context.WithCancel(ctx)
+			watchDone := make(chan struct{})
+			go func() { defer close(watchDone); governor.monitor(watch, s.logger, s.metrics) }()
+			defer func() { cancelWatch(); <-watchDone }()
+		}
+	}
+	if backend, ok := s.deps.backend.(*bridgeChildBackend); ok {
+		if err := backend.bridge.Start(ctx); err != nil {
+			return err
+		}
+		defer func() {
+			shutdown, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+			defer cancel()
+			_ = backend.bridge.Close(shutdown)
+		}()
+	}
 
 	// --- INIT ---
 	s.setState(StateInit)
@@ -811,8 +884,10 @@ func (s *Supervisor) Run(parentCtx context.Context) error {
 	}
 
 	if s.logger != nil {
+		max5, maxHour := s.cfg.EffectiveGitHubBudgets()
 		s.logger.Log("SESSION_START", map[string]any{
 			"version":                            BuildVersion,
+			"coverage":                           s.deps.workerBackend().Coverage(),
 			"build_commit":                       resolvedBuildCommit(),
 			"gh_version":                         detectGHVersion(),
 			"pid":                                os.Getpid(),
@@ -864,8 +939,8 @@ func (s *Supervisor) Run(parentCtx context.Context) error {
 			"slow_lane_evict_ratio":              s.cfg.SlowLaneEvictRatio,
 			"slow_lane_evict_window_ms":          s.cfg.SlowLaneEvictWindow.Milliseconds(),
 			"slow_lane_underlay_ceiling_ms":      s.cfg.SlowLaneUnderlayCeiling.Milliseconds(),
-			"gh_max_calls_5m":                    s.cfg.GitHubMaxCallsPer5Min,
-			"gh_max_calls_hour":                  s.cfg.GitHubMaxCallsPerHour,
+			"gh_max_calls_5m":                    max5,
+			"gh_max_calls_hour":                  maxHour,
 			"gh_min_call_spacing_ms":             s.cfg.GitHubMinCallSpacing.Milliseconds(),
 		})
 	}
@@ -873,13 +948,16 @@ func (s *Supervisor) Run(parentCtx context.Context) error {
 	// --- PORT_CLEANUP (initial across LocalPort + all upstream PoolPorts, NEVER 10808) ---
 	s.setState(StatePortCleanup)
 	cleanPorts := append([]uint16{s.cfg.LocalPort}, s.cfg.PoolPorts()...)
-	_, _ = CleanTargetPorts(
+	if _, err := CleanTargetPorts(
 		s.deps.PortInspector,
 		cleanPorts,
 		uint32(os.Getpid()),
 		DefaultCleanupAllowedImages,
 		s.logger,
-	)
+	); errors.Is(err, ErrPortConflictForeignOwner) {
+		s.setState(StateShutdown)
+		return err
+	}
 
 	// Multi-tunnel pool mode (v6.3 production default: PoolSize >= 2, recommended 2..3).
 	if s.cfg.PoolSize > 1 {
@@ -1389,47 +1467,28 @@ func (s *Supervisor) runSingleHandoverMonitor(ctx context.Context) {
 	if committedFP == "" {
 		s.singleNetworkOffline.Store(true)
 	}
-	var pendingFP string
-	var pendingSince time.Time
-	hasPending := false
+	tracker := networkEpochTracker{initialized: true, current: committedFP, debounce: debounce}
 
 	evalFP := func(now time.Time) {
 		curFP, ferr := fpFn()
 		if ferr != nil {
 			return
 		}
-		if curFP == committedFP {
-			hasPending = false
-			pendingFP = ""
-			pendingSince = time.Time{}
+		oldFP := tracker.current
+		if !tracker.Observe(curFP, now) {
 			return
 		}
-		if !hasPending || curFP != pendingFP {
-			hasPending = true
-			pendingFP = curFP
-			pendingSince = now
-			if debounce > 0 {
-				return
-			}
-		}
-		if now.Sub(pendingSince) < debounce {
-			return
-		}
-		oldFP := committedFP
-		committedFP = curFP
-		hasPending = false
-		pendingFP = ""
-		pendingSince = time.Time{}
 
 		if curFP == "" {
+			s.deps.resetNetworkTransport()
 			s.singleNetworkOffline.Store(true)
 			if s.logger != nil {
-				s.logger.Log("NETWORK_OFFLINE_DETECTED", map[string]any{"prev_fp": oldFP})
+				s.logger.Log("NETWORK_OFFLINE_DETECTED", map[string]any{"prev_fp": telemetryEpoch(oldFP)})
 			}
 		} else if oldFP == "" {
 			s.singleNetworkOffline.Store(false)
 			if s.logger != nil {
-				s.logger.Log("NETWORK_ONLINE_RESTORED", map[string]any{"new_fp": curFP})
+				s.logger.Log("NETWORK_ONLINE_RESTORED", map[string]any{"new_fp": telemetryEpoch(curFP)})
 			}
 			s.NotifyNetworkHandover(oldFP, curFP)
 		} else {
@@ -1528,54 +1587,49 @@ func (s *Supervisor) qualifyBootTunnel(
 }
 
 func (s *Supervisor) spawnChild(ctx context.Context, res *GuardReservation) (<-chan ChildExitResult, error) {
+	ticket := holdDispatch(res)
 	job, err := s.deps.NewJob()
 	if err != nil {
-		if res != nil {
-			res.RefundPreNetwork("job_create_failed")
-		}
+		ticket.finish(0, true, "job_create_failed")
 		return nil, fmt.Errorf("create process job: %w", err)
 	}
 	ring := NewStderrRingBuffer(DefaultStderrRingCap, s.deps.StderrEcho)
 
 	startTime := time.Now()
-	cmd, err := s.deps.StartChild(ctx, s.cfg, ring)
+	cmd, settle, err := startWorkerProcess(ctx, s.deps.workerBackend(), s.cfg, ring, ticket)
 	if err != nil {
 		_ = job.Close()
-		if res != nil {
-			res.RefundPreNetwork("cmd_start_failed")
-		}
+		ticket.finish(0, true, "cmd_start_failed")
 		return nil, err
 	}
-	if res != nil {
-		res.Commit()
-	}
-
-	childPID := int64(0)
-	if cmd.Process != nil {
-		childPID = int64(cmd.Process.Pid)
-		if assignErr := job.Assign(cmd.Process.Pid); assignErr != nil {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-			_ = job.Close()
-			return nil, fmt.Errorf("assign child pid %d to job: %w", cmd.Process.Pid, assignErr)
+	exitCh := make(chan ChildExitResult, 1)
+	waitDone := make(chan struct{})
+	child, err := bindOwnedChild(job, cmd.Process, s.childGen.Add(1), waitDone)
+	if err != nil {
+		_ = job.Close()
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		if settle != nil {
+			settle()
 		}
+		return nil, fmt.Errorf("assign owned child to job: %w", err)
+	}
+	if cmd.Process != nil {
 		_ = s.deps.TuneChildProcess(cmd.Process.Pid)
 	}
 
-	exitCh := make(chan ChildExitResult, 1)
-	waitDone := make(chan struct{})
-
 	s.childMu.Lock()
-	s.activeJob = job
-	s.activeCmd = cmd
+	s.owned = child
 	s.activeRing = ring
-	s.waitDoneCh = waitDone
+	s.activeChildPID.Store(int64(child.Identity().PID))
 	s.childMu.Unlock()
-	s.activeChildPID.Store(childPID)
 
 	go func() {
 		defer close(waitDone)
 		waitErr := cmd.Wait()
+		if settle != nil {
+			settle()
+		}
 		code := 0
 		if waitErr != nil {
 			var exitErr *exec.ExitError
@@ -1597,27 +1651,19 @@ func (s *Supervisor) spawnChild(ctx context.Context, res *GuardReservation) (<-c
 }
 
 func (s *Supervisor) teardownChild() {
-	s.childMu.Lock()
-	job := s.activeJob
-	cmd := s.activeCmd
-	waitDone := s.waitDoneCh
-	s.activeJob = nil
-	s.activeCmd = nil
-	s.waitDoneCh = nil
-	s.childMu.Unlock()
-	s.activeChildPID.Store(0)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	s.teardownChildContext(ctx)
+}
 
-	if job != nil {
-		_ = job.Close()
-	}
-	if cmd != nil && cmd.Process != nil {
-		_ = cmd.Process.Kill()
-	}
-	if waitDone != nil {
-		select {
-		case <-waitDone:
-		case <-time.After(2 * time.Second):
-		}
+func (s *Supervisor) teardownChildContext(ctx context.Context) {
+	s.childMu.Lock()
+	child := s.owned
+	s.owned = nil
+	s.activeChildPID.Store(0)
+	s.childMu.Unlock()
+	if child != nil {
+		_ = child.CloseOwned(ctx)
 	}
 }
 
@@ -2185,51 +2231,46 @@ func (s *Supervisor) executeOrderedShutdown() {
 	s.shutdownOnce.Do(func() {
 		s.setState(StateShutdown)
 
-		// 1. Close :1080 listener synchronously.
-		s.stopActiveProxy(true)
+		started := time.Now()
+		localCtx, cancelLocal := context.WithDeadline(context.Background(), started.Add(1900*time.Millisecond))
+		defer cancelLocal()
+		transportCtx, cancelTransport := context.WithDeadline(localCtx, started.Add(1200*time.Millisecond))
+		defer cancelTransport()
+		bridgeDone := shutdownTask(func() {
+			if backend, ok := s.deps.backend.(*bridgeChildBackend); ok {
+				_ = backend.bridge.Close(transportCtx)
+			}
+		})
+		proxyDone := shutdownTask(func() { s.stopActiveProxy(true) })
 
-		// 2. Tear down multi-tunnel pool or single child JobObject.
 		s.poolMu.Lock()
 		pool := s.activePool
 		s.activePool = nil
 		s.activePoolPtr.Store(nil)
 		s.poolMu.Unlock()
-		var activePoolPorts []uint16
-		if pool != nil {
-			activePoolPorts = pool.ActivePorts()
-			if pool.HasWokenVM() {
-				s.vmWoken.Store(true)
+		if s.deps.flowGovernor != nil {
+			s.deps.flowGovernor.Close()
+		}
+		poolDone := shutdownTask(func() {
+			if pool != nil {
+				pool.Close()
 			}
-			pool.Close()
+		})
+		if pool != nil && pool.HasWokenVM() {
+			s.vmWoken.Store(true)
 		}
-		s.teardownChild()
-
-		// 3. Exact-port cleanup across LocalPort + all upstream pool ports + active/shadow pool ports, excluding self PID.
-		portSeen := make(map[uint16]struct{}, 1+len(s.cfg.PoolPorts())+len(activePoolPorts))
-		cleanPorts := make([]uint16, 0, 1+len(s.cfg.PoolPorts())+len(activePoolPorts))
-		addCleanPort := func(port uint16) {
-			if port == 0 {
-				return
+		resolverDone := shutdownTask(func() {
+			if s.deps.resolver != nil {
+				s.deps.resolver.Close()
 			}
-			if _, ok := portSeen[port]; !ok {
-				portSeen[port] = struct{}{}
-				cleanPorts = append(cleanPorts, port)
-			}
+		})
+		drained := waitShutdown(transportCtx, bridgeDone, proxyDone, poolDone, resolverDone)
+		handleCtx, cancelHandles := context.WithDeadline(localCtx, started.Add(1600*time.Millisecond))
+		defer cancelHandles()
+		if pool != nil && !drained {
+			pool.closeOwnedWorkers(handleCtx)
 		}
-		addCleanPort(s.cfg.LocalPort)
-		for _, port := range s.cfg.PoolPorts() {
-			addCleanPort(port)
-		}
-		for _, port := range activePoolPorts {
-			addCleanPort(port)
-		}
-		_, _ = CleanTargetPorts(
-			s.deps.PortInspector,
-			cleanPorts,
-			uint32(os.Getpid()),
-			DefaultCleanupAllowedImages,
-			s.logger,
-		)
+		s.teardownChildContext(handleCtx)
 
 		// 4. Bounded 'gh codespace stop' ONLY on program exit and ONLY if:
 		//    (a) this session issued at least one GitHub CLI call (TotalAllowed > 0), AND
@@ -2267,17 +2308,33 @@ func (s *Supervisor) executeOrderedShutdown() {
 						}
 					} else {
 						stopOpID = stopRes.OperationID
-						stopRes.Commit()
 					}
 				}
 				if stopSkippedReason == "" {
 					stopInvoked = true
 					stopStart := time.Now()
-					stopCtx, cancelStop := context.WithTimeout(context.Background(), s.cfg.StopTimeout)
-					code, out, err := s.deps.StopCodespace(stopCtx, s.cfg)
+					timeout := s.cfg.StopTimeout
+					if timeout <= 0 {
+						timeout = DefaultStopTimeout
+					}
+					// Only a guard-authorized remote operation gets a separate budget.
+					// Unreserved shutdown remains bounded by the local teardown clock.
+					parent := context.Background()
+					if stopRes == nil {
+						parent = handleCtx
+					}
+					stopCtx, cancelStop := context.WithTimeout(parent, timeout)
+					code, out, err := s.runShutdownStop(stopCtx)
+					holdDispatch(stopRes).finishLegacyCommand(err)
+					ctxErr := stopCtx.Err()
 					cancelStop()
 					stopExitCode = code
 					stopOutput = out
+					if ctxErr != nil {
+						stopOutput = ctxErr.Error()
+					} else if err == nil && code == 0 {
+						stopOutput = "codespace stopped cleanly"
+					}
 					stopDurMS = time.Since(stopStart).Milliseconds()
 					if err != nil {
 						stopErrStr = err.Error()
@@ -2328,11 +2385,24 @@ func (s *Supervisor) executeOrderedShutdown() {
 				fields["stop_operation_id"] = stopOpID
 			}
 			s.logger.Log("SHUTDOWN_COMPLETE", fields)
-			_ = s.logger.Close()
 		}
-		if s.metrics != nil {
-			_ = s.metrics.Close()
+		logDone := shutdownTask(func() {
+			if s.logger != nil {
+				_ = s.logger.Close()
+			}
+		})
+		metricsDone := shutdownTask(func() {
+			if s.metrics != nil {
+				_ = s.metrics.Close()
+			}
+		})
+		flushParent := localCtx
+		if stopInvoked && stopOpID != "" {
+			flushParent = context.Background()
 		}
+		flushCtx, cancelFlush := context.WithTimeout(flushParent, 350*time.Millisecond)
+		defer cancelFlush()
+		waitShutdown(flushCtx, logDone, metricsDone)
 	})
 }
 

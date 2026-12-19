@@ -32,7 +32,7 @@ func TestST01_ConcurrencyBurstAndSoak(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.LocalPort = 0
 	cfg.MaxActiveConns = 128
-	cfg.MaxQueuedConns = 0
+	cfg.MaxQueuedConns = 22
 	cfg.SemaphoreWaitTimeout = 2 * time.Second
 	cfg.DialPaceInterval = 0
 
@@ -43,6 +43,8 @@ func TestST01_ConcurrencyBurstAndSoak(t *testing.T) {
 	if err != nil {
 		t.Fatalf("proxy.Start: %v", err)
 	}
+
+	defer proxy.Stop(true)
 
 	const clients = 150
 	payload := makeDeterministicPayload(32*1024, 9001)
@@ -553,25 +555,17 @@ func TestST06_MixedPrivilegeStartup(t *testing.T) {
 			termErrs:  termErrs,
 		}
 
-		_, err := CleanTargetPorts(inspector, []uint16{1080, 1081}, selfPID, DefaultCleanupAllowedImages, logger)
-		if err != nil {
+		records, err := CleanTargetPorts(inspector, []uint16{1080, 1081}, selfPID, DefaultCleanupAllowedImages, logger)
+		if !errors.Is(err, ErrPortConflictForeignOwner) {
 			t.Fatalf("cycle %d: CleanTargetPorts: %v", cycle, err)
 		}
-
-		killed := inspector.TerminatedCopy()
-		for _, pid := range killed {
-			if pid == 9716 {
-				t.Fatalf("cycle %d (highIL=%v): COLLATERAL KILL attempt on xray.exe (PID 9716)!", cycle, highILMode)
-			}
-			if pid == selfPID {
-				t.Fatalf("cycle %d: SELF-KILL attempt on NetShaper (PID %d)!", cycle, selfPID)
-			}
-			if pid == 2003 {
-				t.Fatalf("cycle %d: non-whitelisted PID 2003 killed!", cycle)
-			}
+		if killed := inspector.TerminatedCopy(); len(killed) != 0 {
+			t.Fatalf("cycle %d: foreign PIDs terminated: %v", cycle, killed)
 		}
-		if len(killed) != 2 {
-			t.Fatalf("cycle %d: expected exactly 2 stale kills (2001, 2002), got %v", cycle, killed)
+		for _, rec := range records {
+			if rec.PID == 9716 {
+				t.Fatalf("cycle %d: an unrelated port was inspected: %+v", cycle, rec)
+			}
 		}
 	}
 
@@ -1130,8 +1124,8 @@ func TestST10_RichTelemetryVerificationAcrossRestarts(t *testing.T) {
 		switch r.Event {
 		case "BOOT_READY":
 			sawBootReady = true
-			if r.Fields["gh_wan_remote"] != "20.50.80.10:443" {
-				t.Fatalf("ST-10 BOOT_READY missing gh_wan_remote: %+v", r.Fields)
+			if r.Fields["gh_wan_remote"] != telemetryPrivacy.alias("20.50.80.10:443") {
+				t.Fatalf("ST-10 BOOT_READY missing opaque gh_wan_remote: %+v", r.Fields)
 			}
 			for _, bk := range []string{"gh_pid", "boot_phase_port_open_ms", "boot_phase_socks5_ms", "boot_quality_p50_ms", "boot_quality_jitter_ms", "child_ecoqos_tuned"} {
 				if _, ok := r.Fields[bk]; !ok {
@@ -1149,8 +1143,8 @@ func TestST10_RichTelemetryVerificationAcrossRestarts(t *testing.T) {
 			if len(missing) > 0 {
 				t.Fatalf("ST-10 PROBE_SUMMARY missing required fields %v: %+v", missing, r.Fields)
 			}
-			if r.Fields["gh_wan_remote"] != "20.50.80.10:443" {
-				t.Fatalf("ST-10 PROBE_SUMMARY bad gh_wan_remote: %+v", r.Fields)
+			if r.Fields["gh_wan_remote"] != telemetryPrivacy.alias("20.50.80.10:443") {
+				t.Fatalf("ST-10 PROBE_SUMMARY bad opaque gh_wan_remote: %+v", r.Fields)
 			}
 			summaryFieldsOK = true
 		case "RECOVERY_FROM_DEGRADED":

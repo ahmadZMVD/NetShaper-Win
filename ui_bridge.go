@@ -605,14 +605,140 @@ func NormalizeTheme(theme string) string {
 	return ThemeDark
 }
 
+// UITransportSettings carries the effective preferences for the next connection.
+type UITransportSettings struct {
+	ManagedTransport bool   `json:"managedTransport"`
+	CompatTLS        bool   `json:"compatTls"`
+	ResolverPool     bool   `json:"resolverPool"`
+	DoHEndpoints     string `json:"dohEndpoints"`
+	FlowAdapt        bool   `json:"flowAdapt"`
+	HealthConfirm    bool   `json:"healthConfirm"`
+	RegionScore      bool   `json:"regionScore"`
+	PaceUpload       bool   `json:"paceUpload"`
+	DiagnosticDetail bool   `json:"diagnosticDetail"`
+}
+
+func (cfg UIConfig) TransportSettings() UITransportSettings {
+	return UITransportSettings{
+		ManagedTransport: cfg.ManagedTransport,
+		CompatTLS:        cfg.CompatTLS,
+		ResolverPool:     cfg.ResolverPool,
+		DoHEndpoints:     cfg.DoHEndpoints,
+		FlowAdapt:        cfg.FlowAdapt,
+		HealthConfirm:    cfg.HealthConfirm,
+		RegionScore:      cfg.RegionScore,
+		PaceUpload:       cfg.PaceUpload,
+		DiagnosticDetail: cfg.DiagnosticDetail,
+	}
+}
+
+func transportSettingsFromConfig(cfg Config) UITransportSettings {
+	return UITransportSettings{
+		ManagedTransport: cfg.ManagedTransport,
+		CompatTLS:        cfg.CompatTLS,
+		ResolverPool:     cfg.ResolverPool,
+		DoHEndpoints:     cfg.DoHEndpoints,
+		FlowAdapt:        cfg.FlowAdapt,
+		HealthConfirm:    cfg.HealthConfirm,
+		RegionScore:      cfg.RegionScore,
+		PaceUpload:       cfg.PaceUpload,
+		DiagnosticDetail: cfg.DiagnosticDetail,
+	}
+}
+
+func (s UITransportSettings) apply(cfg *Config) {
+	cfg.ManagedTransport = s.ManagedTransport
+	cfg.CompatTLS = s.CompatTLS
+	cfg.ResolverPool = s.ResolverPool
+	cfg.DoHEndpoints = s.DoHEndpoints
+	cfg.FlowAdapt = s.FlowAdapt
+	cfg.HealthConfirm = s.HealthConfirm
+	cfg.RegionScore = s.RegionScore
+	cfg.PaceUpload = s.PaceUpload
+	cfg.DiagnosticDetail = s.DiagnosticDetail
+}
+
+func (s UITransportSettings) store(cfg *UIConfig) {
+	cfg.ManagedTransport = s.ManagedTransport
+	cfg.CompatTLS = s.CompatTLS
+	cfg.ResolverPool = s.ResolverPool
+	cfg.DoHEndpoints = s.DoHEndpoints
+	cfg.FlowAdapt = s.FlowAdapt
+	cfg.HealthConfirm = s.HealthConfirm
+	cfg.RegionScore = s.RegionScore
+	cfg.PaceUpload = s.PaceUpload
+	cfg.DiagnosticDetail = s.DiagnosticDetail
+}
+
+// Keep explicit launch choices out of unrelated preference saves.
+func mergeTransportLaunch(cfg *Config, saved UITransportSettings) {
+	mask := cfg.explicitTransportFlags
+	if mask&overrideManagedTransport == 0 {
+		cfg.ManagedTransport = saved.ManagedTransport
+	}
+	if mask&overrideCompatTLS == 0 {
+		cfg.CompatTLS = saved.CompatTLS
+	}
+	if mask&overrideResolverPool == 0 {
+		cfg.ResolverPool = saved.ResolverPool
+	}
+	if mask&overrideDoHEndpoints == 0 {
+		cfg.DoHEndpoints = saved.DoHEndpoints
+	}
+	if mask&overrideFlowAdapt == 0 {
+		cfg.FlowAdapt = saved.FlowAdapt
+	}
+	if mask&overrideHealthConfirm == 0 {
+		cfg.HealthConfirm = saved.HealthConfirm
+	}
+	if mask&overrideRegionScore == 0 {
+		cfg.RegionScore = saved.RegionScore
+	}
+	if mask&overridePaceUpload == 0 {
+		cfg.PaceUpload = saved.PaceUpload
+	}
+	if mask&overrideDiagnosticDetail == 0 {
+		cfg.DiagnosticDetail = saved.DiagnosticDetail
+	}
+}
+
+// Managed transport provides the bridge, TLS, resolver, region and flow stack.
+// The CLI permits independent selections, including health confirmation.
+func NormalizeAndValidateTransportSettings(in UITransportSettings) (UITransportSettings, error) {
+	if _, err := parseDoHEndpoints(in.DoHEndpoints); err != nil {
+		return UITransportSettings{}, errors.New("Use up to eight public IP or IP=hostname entries, separated by commas (1024 bytes maximum).")
+	}
+	in.DoHEndpoints = strings.TrimSpace(in.DoHEndpoints)
+	return in, nil
+}
+
+func SanitizeLoadedUIConfigTransport(cfg *UIConfig) {
+	s, err := NormalizeAndValidateTransportSettings(cfg.TransportSettings())
+	if err != nil {
+		s = cfg.TransportSettings()
+		s.DoHEndpoints = ""
+		s, _ = NormalizeAndValidateTransportSettings(s)
+	}
+	s.store(cfg)
+}
+
 // UIConfig holds portable user UI preferences stored in netshaper_ui.json next to NetShaper.exe.
 type UIConfig struct {
-	CodespaceName  string `json:"codespace_name"`
-	MinimizeToTray bool   `json:"minimize_to_tray"`
-	LastAccount    string `json:"last_account,omitempty"`
-	StopPolicy     string `json:"stop_policy,omitempty"`
-	RoutingProfile string `json:"routing_profile,omitempty"`
-	Theme          string `json:"theme,omitempty"`
+	CodespaceName    string `json:"codespace_name"`
+	MinimizeToTray   bool   `json:"minimize_to_tray"`
+	LastAccount      string `json:"last_account,omitempty"`
+	StopPolicy       string `json:"stop_policy,omitempty"`
+	RoutingProfile   string `json:"routing_profile,omitempty"`
+	Theme            string `json:"theme,omitempty"`
+	ManagedTransport bool   `json:"managed_transport"`
+	CompatTLS        bool   `json:"compat_tls"`
+	ResolverPool     bool   `json:"resolver_pool"`
+	DoHEndpoints     string `json:"doh_endpoints,omitempty"`
+	FlowAdapt        bool   `json:"flow_adapt,omitempty"`
+	HealthConfirm    bool   `json:"health_confirm,omitempty"`
+	RegionScore      bool   `json:"region_score,omitempty"`
+	PaceUpload       bool   `json:"pace_upload,omitempty"`
+	DiagnosticDetail bool   `json:"diagnostic_detail,omitempty"`
 }
 
 // DefaultUIConfig returns portable defaults seeded with defaultCodespace.
@@ -621,6 +747,7 @@ func DefaultUIConfig(defaultCodespace string) UIConfig {
 		defaultCodespace = DefaultCodespaceName
 	}
 	return UIConfig{
+		ManagedTransport: true, CompatTLS: true, ResolverPool: true,
 		CodespaceName:  strings.TrimSpace(defaultCodespace),
 		MinimizeToTray: true,
 		StopPolicy:     StopPolicyAsk,
@@ -660,6 +787,22 @@ func LoadUIConfig(defaultCodespace string, explicitPath string) (UIConfig, strin
 		if err := json.Unmarshal(data, &parsed); err != nil {
 			continue
 		}
+		if parsed.DoHEndpoints == legacyDoH {
+			var keys map[string]json.RawMessage
+			if json.Unmarshal(data, &keys) == nil {
+				parsed.DoHEndpoints = ""
+				if keys["managed_transport"] == nil {
+					parsed.ManagedTransport = true
+				}
+				if keys["compat_tls"] == nil {
+					parsed.CompatTLS = true
+				}
+				if keys["resolver_pool"] == nil {
+					parsed.ResolverPool = true
+				}
+			}
+		}
+		SanitizeLoadedUIConfigTransport(&parsed)
 		if err := ValidateCodespaceName(strings.TrimSpace(parsed.CodespaceName)); err != nil {
 			parsed.CodespaceName = def.CodespaceName
 		} else {
@@ -762,54 +905,58 @@ type QuotaInfo struct {
 
 // UISnapshot is a 100% immutable value snapshot read wait-free by the Win32 UI thread T0.
 type UISnapshot struct {
-	State               ControllerState
-	SupervisorState     SupervisorState
-	CodespaceName       string
-	LocalAddr           string
-	PoolSize            int
-	HealthyWorkers      int
-	DegradedWorkers     int
-	RoutingMode         string
-	PrimaryTunnelID     string
-	LatencyP50MS        float64
-	UnderlayMS          float64
-	ActiveConns         int64
-	PeakConns           int64
-	MaxActiveConns      int
-	QueuedConns         int64
-	SemaphoreRejects    uint64
-	BytesUp             uint64
-	BytesDown           uint64
-	SessionStartedAt    time.Time
-	Uptime              time.Duration
-	GuardCalls5Min      int
-	GuardMax5Min        int
-	GuardCallsHour      int
-	GuardMaxHour        int
-	GuardCooldownMS     int64
-	GuardBudgetWaitMS   int64
-	GuardThrottleWaitMS int64
-	GuardThrottleReason string
-	GuardThrottleWindow string
-	GuardRateLimits     int64
-	Workers             []TunnelSnapshot
-	LastError           string
-	Auth                AuthInfo
-	Quota               QuotaInfo
-	CanEditCodespace    bool
-	ConfigPath          string
-	StopPolicy          string
-	RoutingProfile      string
-	Theme               string
-	StickyAnchorID      string
-	ActiveTunnelID      string
-	ExportStatus        string
-	SpeedUpBPS          int64
-	SpeedDownBPS        int64
-	StoppingCodespace   bool
-	TimerActive         bool
-	TimerRemainingSec   int64
-	TimerAction         string
+	TransportStatus          string
+	TransportSettings        UITransportSettings `json:"transportSettings"`
+	TransportRestartRequired bool                `json:"transportRestartRequired"`
+	BuildVersion             string
+	State                    ControllerState
+	SupervisorState          SupervisorState
+	CodespaceName            string
+	LocalAddr                string
+	PoolSize                 int
+	HealthyWorkers           int
+	DegradedWorkers          int
+	RoutingMode              string
+	PrimaryTunnelID          string
+	LatencyP50MS             float64
+	UnderlayMS               float64
+	ActiveConns              int64
+	PeakConns                int64
+	MaxActiveConns           int
+	QueuedConns              int64
+	SemaphoreRejects         uint64
+	BytesUp                  uint64
+	BytesDown                uint64
+	SessionStartedAt         time.Time
+	Uptime                   time.Duration
+	GuardCalls5Min           int
+	GuardMax5Min             int
+	GuardCallsHour           int
+	GuardMaxHour             int
+	GuardCooldownMS          int64
+	GuardBudgetWaitMS        int64
+	GuardThrottleWaitMS      int64
+	GuardThrottleReason      string
+	GuardThrottleWindow      string
+	GuardRateLimits          int64
+	Workers                  []TunnelSnapshot
+	LastError                string
+	Auth                     AuthInfo
+	Quota                    QuotaInfo
+	CanEditCodespace         bool
+	ConfigPath               string
+	StopPolicy               string
+	RoutingProfile           string
+	Theme                    string
+	StickyAnchorID           string
+	ActiveTunnelID           string
+	ExportStatus             string
+	SpeedUpBPS               int64
+	SpeedDownBPS             int64
+	StoppingCodespace        bool
+	TimerActive              bool
+	TimerRemainingSec        int64
+	TimerAction              string
 }
 
 // ControllerDeps enables deterministic dependency injection for unit/chaos testing without network calls.
@@ -836,15 +983,18 @@ type SessionController struct {
 	deps  ControllerDeps
 	guard *GitHubGuard // Single process-lifetime GitHubGuard (immune to rapid Start/Stop spam)
 
-	cfgMu     sync.RWMutex
-	baseCfg   Config
-	uiCfg     UIConfig
-	uiCfgPath string
-	lastErr   string
-	authInfo  AuthInfo
-	quotaInfo QuotaInfo
-	ctrlState ControllerState
-	sessionAt time.Time
+	saveMu           sync.Mutex
+	cfgMu            sync.RWMutex
+	bootedTransport  UITransportSettings
+	hasActiveSession bool
+	baseCfg          Config
+	uiCfg            UIConfig
+	uiCfgPath        string
+	lastErr          string
+	authInfo         AuthInfo
+	quotaInfo        QuotaInfo
+	ctrlState        ControllerState
+	sessionAt        time.Time
 
 	// Private leaf lock solely for cancelling the active Supervisor run (never touched by ProxyServer/TunnelPool).
 	runMu           sync.Mutex
@@ -874,6 +1024,7 @@ type SessionController struct {
 
 	desiredRunning         atomic.Bool
 	desiredGen             atomic.Uint64
+	authCode               atomic.Pointer[string]
 	reauthRequested        atomic.Bool
 	stopCodespaceRequested atomic.Bool
 	stoppingCodespace      atomic.Bool
@@ -944,6 +1095,7 @@ func resolveArchiveLogConfig(cfg Config) (string, LogArchiveConfig) {
 
 // NewSessionController initializes the decoupled UI bridge with one shared process-lifetime GitHubGuard.
 func NewSessionController(baseCfg Config, deps ControllerDeps) *SessionController {
+	telemetryPrivacy.RegisterSecretLiteral(baseCfg.CodespaceName)
 	if baseCfg.CodespaceCachePath == "" {
 		if deps.CachePath != "" {
 			baseCfg.CodespaceCachePath = deps.CachePath
@@ -952,6 +1104,11 @@ func NewSessionController(baseCfg Config, deps ControllerDeps) *SessionControlle
 		}
 	}
 	uiCfg, cfgPath := LoadUIConfig(baseCfg.CodespaceName, deps.UIConfigPath)
+	// With no preferences file preserve ParseConfig defaults, including
+	// implicit TLS and resolver settings on a managed CLI launch.
+	if _, err := os.Stat(cfgPath); err == nil {
+		mergeTransportLaunch(&baseCfg, uiCfg.TransportSettings())
+	}
 	if baseCfg.CodespaceExplicit {
 		if err := ValidateCodespaceName(strings.TrimSpace(baseCfg.CodespaceName)); err == nil {
 			baseCfg.CodespaceName = strings.TrimSpace(baseCfg.CodespaceName)
@@ -960,6 +1117,7 @@ func NewSessionController(baseCfg Config, deps ControllerDeps) *SessionControlle
 	} else if err := ValidateCodespaceName(uiCfg.CodespaceName); err == nil {
 		baseCfg.CodespaceName = uiCfg.CodespaceName
 	}
+	telemetryPrivacy.RegisterSecretLiteral(baseCfg.CodespaceName)
 	if _, statErr := os.Stat(cfgPath); statErr == nil {
 		baseCfg.RoutingProfile = NormalizeRoutingProfile(uiCfg.RoutingProfile)
 	} else if strings.TrimSpace(baseCfg.RoutingProfile) != "" {
@@ -1035,7 +1193,7 @@ func NewSessionController(baseCfg Config, deps ControllerDeps) *SessionControlle
 	c.lastLogPath = initLogPath
 	c.lastArchiveDir = initArchCfg.ArchiveDir
 
-	// Passive local disk read of GitHub CLI hosts.yml — 0 network calls, 0 gh subprocess spawns!
+	// Passive local disk read of GitHub CLI hosts.yml â€” 0 network calls, 0 gh subprocess spawns!
 	if user := deps.ReadLocalHostsFn(); user != "" {
 		c.authInfo = AuthInfo{
 			LoggedIn:   true,
@@ -1051,17 +1209,18 @@ func NewSessionController(baseCfg Config, deps ControllerDeps) *SessionControlle
 	} else {
 		c.authInfo = AuthInfo{
 			LoggedIn:   false,
-			StatusText: "Not verified — click Switch Account / Re-Auth",
+			StatusText: "Not verified â€” click Switch Account / Re-Auth",
 		}
 	}
 
-	c.appendTerminalLog(LogInfo, fmt.Sprintf("[UI] NetShaper v7.0 ready | codespace=%s | proxy=%s | pool=%d",
-		baseCfg.CodespaceName, baseCfg.LocalAddr(), baseCfg.PoolSize))
+	c.appendTerminalLog(LogInfo, fmt.Sprintf("[UI] NetShaper %s ready | proxy=%s | pool=%d",
+		BuildVersion, baseCfg.LocalAddr(), baseCfg.PoolSize))
 	c.publishSnapshotNow()
 	return c
 }
 
 func (c *SessionController) appendTerminalLog(sev LogSeverity, text string) {
+	text, _ = telemetryPrivacy.ScrubString(text)
 	now := time.Now().In(time.Local)
 	c.logs.AppendAt(now, sev, text)
 	c.smartLogs.AppendAt(now, sev, text)
@@ -1441,24 +1600,24 @@ func (c *SessionController) timerWorker() {
 func (c *SessionController) fireAutoDisconnectTimer(action string) {
 	snap := c.Snapshot()
 	if snap.State == CtrlStopped || snap.State == CtrlStopping {
-		c.appendTerminalLog(LogInfo, "[Timer] Expired while already stopped — cleared")
+		c.appendTerminalLog(LogInfo, "[Timer] Expired while already stopped â€” cleared")
 		c.dirtyMask.Or(DirtyTelemetry | DirtyConfig)
 		c.publishSnapshotNow()
 		return
 	}
 	switch action {
 	case TimerActionStop:
-		c.appendTerminalLog(LogInfo, "[Timer] Expired — disconnecting & stopping Codespace")
+		c.appendTerminalLog(LogInfo, "[Timer] Expired â€” disconnecting & stopping Codespace")
 		c.RequestStopWithPolicy(true)
 		c.dirtyMask.Or(DirtyTelemetry | DirtyConfig)
 		c.publishSnapshotNow()
 	case TimerActionKeep:
-		c.appendTerminalLog(LogInfo, "[Timer] Expired — disconnecting (keeping Codespace warm)")
+		c.appendTerminalLog(LogInfo, "[Timer] Expired â€” disconnecting (keeping Codespace warm)")
 		c.RequestStopWithPolicy(false)
 		c.dirtyMask.Or(DirtyTelemetry | DirtyConfig)
 		c.publishSnapshotNow()
 	case TimerActionAsk:
-		c.appendTerminalLog(LogInfo, "[Timer] Expired — awaiting disconnect confirmation")
+		c.appendTerminalLog(LogInfo, "[Timer] Expired â€” awaiting disconnect confirmation")
 		c.timerAskPending.Store(true)
 		c.dirtyMask.Or(DirtyTelemetry | DirtyConfig)
 		c.publishSnapshotNow()
@@ -1480,6 +1639,7 @@ func (c *SessionController) setCtrlState(st ControllerState) {
 }
 
 func (c *SessionController) setLastError(msg string) {
+	msg, _ = telemetryPrivacy.ScrubString(msg)
 	c.cfgMu.Lock()
 	c.lastErr = msg
 	c.cfgMu.Unlock()
@@ -1579,6 +1739,8 @@ func (c *SessionController) RequestStopCodespaceNow() bool {
 
 // SetStopPolicy validates and atomically persists the disconnect/exit Codespace stop policy ("ask"|"stop"|"keep").
 func (c *SessionController) SetStopPolicy(policy string) error {
+	c.saveMu.Lock()
+	defer c.saveMu.Unlock()
 	trimmed := strings.ToLower(strings.TrimSpace(policy))
 	switch trimmed {
 	case StopPolicyAsk, StopPolicyStop, StopPolicyKeep:
@@ -1642,8 +1804,58 @@ func (c *SessionController) ApplyDisconnectDecision(stopCodespace bool, remember
 	return strings.EqualFold(strings.TrimSpace(intent), DisconnectIntentExit), nil
 }
 
+func (c *SessionController) SetTransportSettings(req UITransportSettings) error {
+	clean, err := NormalizeAndValidateTransportSettings(req)
+	if err != nil {
+		return err
+	}
+	c.saveMu.Lock()
+	defer c.saveMu.Unlock()
+	return c.saveTransportLocked(clean)
+}
+
+// Serialize all preference writers, but keep cfgMu free during disk I/O.
+func (c *SessionController) saveTransportLocked(clean UITransportSettings) error {
+	c.cfgMu.RLock()
+	next, path := c.uiCfg, c.uiCfgPath
+	c.cfgMu.RUnlock()
+	clean.store(&next)
+	saved, err := SaveUIConfig(next, path)
+	if err != nil {
+		return errors.New("Could not save transport settings. Check folder permissions.")
+	}
+	c.cfgMu.Lock()
+	c.uiCfg, c.uiCfgPath = next, saved
+	clean.apply(&c.baseCfg)
+	c.cfgMu.Unlock()
+	c.dirtyMask.Or(DirtyConfig)
+	c.publishSnapshotNow()
+	return nil
+}
+
+func (c *SessionController) ApplyCellularPreset() error {
+	c.saveMu.Lock()
+	defer c.saveMu.Unlock()
+	c.cfgMu.RLock()
+	endpoints := c.baseCfg.DoHEndpoints
+	c.cfgMu.RUnlock()
+	preset := UITransportSettings{ManagedTransport: true, CompatTLS: true, ResolverPool: true, FlowAdapt: true, HealthConfirm: true, DoHEndpoints: endpoints}
+	clean, err := NormalizeAndValidateTransportSettings(preset)
+	if err != nil {
+		preset.DoHEndpoints = ""
+		clean = preset
+	}
+	return c.saveTransportLocked(clean)
+}
+
+func (c *SessionController) ResetTransportSettings() error {
+	return c.SetTransportSettings(UITransportSettings{})
+}
+
 // SetRoutingProfile validates, persists, and live-applies the traffic routing profile ("balanced"|"sticky").
 func (c *SessionController) SetRoutingProfile(profile string) error {
+	c.saveMu.Lock()
+	defer c.saveMu.Unlock()
 	trimmed := strings.ToLower(strings.TrimSpace(profile))
 	switch trimmed {
 	case "balanced", "sticky":
@@ -1679,6 +1891,8 @@ func (c *SessionController) SetRoutingProfile(profile string) error {
 
 // SetTheme strictly validates ("dark"|"light") and persists the UI theme preference.
 func (c *SessionController) SetTheme(theme string) error {
+	c.saveMu.Lock()
+	defer c.saveMu.Unlock()
 	trimmed := strings.ToLower(strings.TrimSpace(theme))
 	switch trimmed {
 	case ThemeDark, ThemeLight:
@@ -1784,6 +1998,8 @@ func (c *SessionController) cancelInFlightQuota() {
 // SetCodespaceName validates, persists to netshaper_ui.json, and updates active Config + GitHubGuard cache.
 // Strictly rejected while a tunnel session is active so start/stop codespace names can never drift.
 func (c *SessionController) SetCodespaceName(name string) error {
+	c.saveMu.Lock()
+	defer c.saveMu.Unlock()
 	trimmed := strings.TrimSpace(name)
 	if err := ValidateCodespaceName(trimmed); err != nil {
 		c.appendTerminalLog(LogError, "[Config] Invalid codespace name: "+err.Error())
@@ -1807,6 +2023,7 @@ func (c *SessionController) SetCodespaceName(name string) error {
 	cachePath := c.baseCfg.CodespaceCachePath
 	c.cfgMu.Unlock()
 
+	telemetryPrivacy.RegisterSecretLiteral(trimmed)
 	c.cancelInFlightQuota()
 	savedPath, saveErr := SaveUIConfig(uiCfgCopy, prefPath)
 	if saveErr != nil {
@@ -1815,7 +2032,7 @@ func (c *SessionController) SetCodespaceName(name string) error {
 		c.cfgMu.Lock()
 		c.uiCfgPath = savedPath
 		c.cfgMu.Unlock()
-		c.appendTerminalLog(LogSuccess, fmt.Sprintf("[Config] Codespace set to %s (saved %s)", trimmed, filepath.Base(savedPath)))
+		c.appendTerminalLog(LogSuccess, "[Config] Codespace selection updated")
 	}
 
 	// Re-bind persistent warm-state cache to the new codespace name immediately.
@@ -1841,7 +2058,7 @@ func (c *SessionController) RequestReAuth() error {
 	c.desiredRunning.Store(false)
 	c.desiredGen.Add(1)
 	c.cancelActiveRun("ui_reauth")
-	c.appendTerminalLog(LogInfo, "[Auth] Switch Account / Re-Auth requested — stopping active tunnel...")
+	c.appendTerminalLog(LogInfo, "[Auth] Switch Account / Re-Auth requested â€” stopping active tunnel...")
 	c.signalWake()
 	return nil
 }
@@ -1970,7 +2187,7 @@ func (c *SessionController) runSingleSupervisorSession() {
 		msg := "Set Codespace name in Account tab first"
 		c.desiredRunning.Store(false)
 		c.setLastError(msg)
-		c.appendTerminalLog(LogError, "[Start] Aborted: placeholder 'my-codespace' is not configured — enter your Codespace name in Account tab and click Apply")
+		c.appendTerminalLog(LogError, "[Start] Aborted: placeholder 'my-codespace' is not configured â€” enter your Codespace name in Account tab and click Apply")
 		c.setCtrlState(CtrlStopped)
 		return
 	}
@@ -2027,6 +2244,7 @@ func (c *SessionController) runSingleSupervisorSession() {
 		c.guard.SetSinks(eventLogger, metricsEmitter)
 		defer c.guard.SetSinks(nil, nil)
 		if gs := c.guard.CachedSnapshot(); gs.ThrottleWaitMS > 0 {
+			c.guard.logThrottle("ui_start", GuardClassRecovery, gs.ThrottleReason, time.Duration(gs.ThrottleWaitMS)*time.Millisecond, gs)
 			c.appendTerminalLog(LogWarn, fmt.Sprintf("[WAF Guard] Waiting %s (%s) before spawning gh",
 				FormatDurationShort(time.Duration(gs.ThrottleWaitMS)*time.Millisecond), gs.ThrottleReason))
 		}
@@ -2089,6 +2307,10 @@ func (c *SessionController) runSingleSupervisorSession() {
 		}
 	}
 
+	c.cfgMu.Lock()
+	c.bootedTransport = transportSettingsFromConfig(cfg)
+	c.hasActiveSession = true
+	c.cfgMu.Unlock()
 	sup := NewSupervisor(cfg, eventLogger, supDeps)
 	runCtx, runCancel := context.WithCancel(context.Background())
 	runDoneCh := make(chan error, 1)
@@ -2146,6 +2368,9 @@ func (c *SessionController) runSingleSupervisorSession() {
 	c.activeRunCancel = nil
 	c.runMu.Unlock()
 	c.activeSup.Store(nil)
+	c.cfgMu.Lock()
+	c.hasActiveSession = false
+	c.cfgMu.Unlock()
 
 	if runErr != nil && c.desiredRunning.Load() && !c.shuttingDown.Load() {
 		c.desiredRunning.Store(false)
@@ -2198,13 +2423,23 @@ func (c *SessionController) executeReAuthSequence() {
 	authCtx, cancel := context.WithTimeout(c.stopCtx, 5*time.Minute)
 	defer cancel()
 
-	// Step 1: Interactive `gh auth login` in its own dedicated console window (never AllocConsole inside NetShaper.exe!).
-	c.appendTerminalLog(LogInfo, "[Auth] Step 1/2: Running 'gh auth login' in interactive console...")
+	authCtx = context.WithValue(authCtx, authPromptKey{}, func(code string) {
+		if code == "" {
+			c.authCode.Store(nil)
+		} else {
+			telemetryPrivacy.RegisterEphemeralSecret(code)
+			c.authCode.Store(&code)
+		}
+		c.dirtyMask.Or(DirtyAuth)
+		c.signalSnapshot()
+	})
+	defer c.authCode.Store(nil)
+	c.appendTerminalLog(LogInfo, "[Auth] Sign in through the browser. Check Account for the device code.")
 	code1, err1 := c.deps.RunInteractiveGH(authCtx, "auth", "login")
 	if err1 != nil || code1 != 0 {
 		msg := fmt.Sprintf("gh auth login exited with code %d", code1)
 		if err1 != nil {
-			msg = fmt.Sprintf("gh auth login failed: %v", err1)
+			msg = "GitHub browser login failed"
 		}
 		c.appendTerminalLog(LogError, "[Auth] "+msg)
 		c.cfgMu.Lock()
@@ -2224,7 +2459,7 @@ func (c *SessionController) executeReAuthSequence() {
 	if err2 != nil || code2 != 0 {
 		msg := fmt.Sprintf("gh auth refresh exited with code %d", code2)
 		if err2 != nil {
-			msg = fmt.Sprintf("gh auth refresh failed: %v", err2)
+			msg = "GitHub scope refresh failed"
 		}
 		c.appendTerminalLog(LogError, "[Auth] "+msg)
 		c.cfgMu.Lock()
@@ -2280,6 +2515,7 @@ func (c *SessionController) executeReAuthSequence() {
 	c.authGen.Add(1)
 	c.billingForbiddenAuthGen.Store(-1)
 	c.cancelInFlightQuota()
+	c.saveMu.Lock()
 	c.cfgMu.Lock()
 	c.authInfo = info
 	c.quotaInfo = QuotaInfo{}
@@ -2290,11 +2526,12 @@ func (c *SessionController) executeReAuthSequence() {
 
 	if info.Username != "" {
 		_, _ = SaveUIConfig(uiCfgCopy, prefPath)
-		c.appendTerminalLog(LogSuccess, fmt.Sprintf("[Auth] Active GitHub account: @%s", info.Username))
+		c.appendTerminalLog(LogSuccess, "[Auth] Active GitHub account verified")
 	} else {
 		c.appendTerminalLog(LogInfo, "[Auth] Re-Auth sequence completed")
 	}
 
+	c.saveMu.Unlock()
 	c.dirtyMask.Or(DirtyAuth | DirtyQuota)
 	c.setCtrlState(CtrlStopped)
 }
@@ -2331,12 +2568,12 @@ func (c *SessionController) executeStopCodespaceSequence() {
 			c.setLastError(msg)
 			return
 		}
-		stopRes.Commit()
 	}
 
 	c.appendTerminalLog(LogInfo, fmt.Sprintf("[Codespace] Stopping Codespace %s...", csName))
 	stopCtx, cancel := context.WithTimeout(c.stopCtx, stopTimeout)
 	stdout, stderr, code, err := c.deps.RunSilentGH(stopCtx, "codespace", "stop", "-c", csName)
+	holdDispatch(stopRes).finishLegacyCommand(err)
 	cancel()
 
 	if err != nil || code != 0 {
@@ -2418,12 +2655,12 @@ func (c *SessionController) runQuotaCheck(qParentCtx context.Context, gen uint64
 			qRes.RefundPreNetwork("quota_cancelled_before_gh")
 			return
 		}
-		qRes.Commit()
 	}
 
 	c.appendTerminalLog(LogInfo, "[Quota] Querying GitHub Codespaces API (on-demand)...")
 	qCtx, cancel := context.WithTimeout(qParentCtx, c.deps.QuotaTimeout)
 	stdout, stderr, code, err := c.deps.RunSilentGH(qCtx, "api", "/user/codespaces")
+	holdDispatch(qRes).finishLegacyCommand(err)
 	cancel()
 
 	if c.authGen.Load() != gen {
@@ -2496,16 +2733,18 @@ func (c *SessionController) runQuotaCheck(qParentCtx context.Context, gen uint64
 		return
 	}
 
-	// Optional Billing Usage query — strictly gated by GitHubGuard spacing (2s) and isolated from 403 scope penalties.
+	// Optional Billing Usage query â€” strictly gated by GitHubGuard spacing (2s) and isolated from 403 scope penalties.
 	if ownerLogin != "" && ValidateCodespaceName(ownerLogin) == nil {
 		if c.billingForbiddenAuthGen.Load() == int64(gen) {
 			qInfo.BillingAvailable = false
-			qInfo.BillingNote = "Billing scope unavailable (HTTP 403) — cached for active account"
+			qInfo.BillingNote = "Billing scope unavailable (HTTP 403) â€” cached for active account"
 		} else {
 			billingAllowed := true
+			var bRes *GuardReservation
 			if c.guard != nil {
-				var bRes *GuardReservation
-				bRes, wait, why := c.guard.Reserve("ui_quota_billing", GuardClassOptional)
+				var wait time.Duration
+				var why string
+				bRes, wait, why = c.guard.Reserve("ui_quota_billing", GuardClassOptional)
 				if bRes == nil && why == "min_call_spacing" && wait > 0 && wait <= 3*time.Second {
 					tm := time.NewTimer(wait + 25*time.Millisecond)
 					select {
@@ -2524,18 +2763,17 @@ func (c *SessionController) runQuotaCheck(qParentCtx context.Context, gen uint64
 				}
 				if bRes == nil {
 					billingAllowed = false
-					qInfo.BillingNote = fmt.Sprintf("Billing check skipped (%s) — showing machine tier", why)
+					qInfo.BillingNote = fmt.Sprintf("Billing check skipped (%s) â€” showing machine tier", why)
 				} else if c.authGen.Load() != gen || qParentCtx.Err() != nil {
 					bRes.RefundPreNetwork("billing_cancelled_before_gh")
 					return
-				} else {
-					bRes.Commit()
 				}
 			}
 
 			if billingAllowed {
 				bCtx, bCancel := context.WithTimeout(qParentCtx, c.deps.QuotaTimeout)
 				bOut, bErrOut, bCode, bErr := c.deps.RunSilentGH(bCtx, "api", fmt.Sprintf("/users/%s/settings/billing/usage", ownerLogin))
+				holdDispatch(bRes).finishLegacyCommand(bErr)
 				bCancel()
 
 				if c.authGen.Load() != gen {
@@ -2550,7 +2788,7 @@ func (c *SessionController) runQuotaCheck(qParentCtx context.Context, gen uint64
 						qInfo.BillingNote = "Live GitHub billing usage"
 					} else {
 						qInfo.BillingAvailable = false
-						qInfo.BillingNote = "No Codespaces billing items reported — showing machine tier"
+						qInfo.BillingNote = "No Codespaces billing items reported â€” showing machine tier"
 					}
 				} else {
 					combinedB := strings.TrimSpace(bErrOut)
@@ -2567,10 +2805,10 @@ func (c *SessionController) runQuotaCheck(qParentCtx context.Context, gen uint64
 					} else if IsQuotaBillingScope403(combinedB) {
 						c.billingForbiddenAuthGen.Store(int64(gen))
 						qInfo.BillingAvailable = false
-						qInfo.BillingNote = "Billing scope unavailable (HTTP 403) — using machine tier & local timer"
+						qInfo.BillingNote = "Billing scope unavailable (HTTP 403) â€” using machine tier & local timer"
 					} else {
 						qInfo.BillingAvailable = false
-						qInfo.BillingNote = "Billing endpoint unavailable — using machine tier & local timer"
+						qInfo.BillingNote = "Billing endpoint unavailable â€” using machine tier & local timer"
 					}
 				}
 			}
@@ -2664,6 +2902,8 @@ func (c *SessionController) publishSnapshotNow() {
 	c.cfgMu.RLock()
 	cfg := c.baseCfg
 	uiCfg := c.uiCfg
+	transport := transportSettingsFromConfig(cfg)
+	restart := c.hasActiveSession && transport != c.bootedTransport
 	ctrlSt := c.ctrlState
 	lastErr := c.lastErr
 	auth := c.authInfo
@@ -2687,27 +2927,30 @@ func (c *SessionController) publishSnapshotNow() {
 	stoppingCS := c.stoppingCodespace.Load()
 	timerActive, timerRemSec, timerAction := c.readTimerState(now.Round(0))
 	snap := UISnapshot{
-		State:             ctrlSt,
-		SupervisorState:   StateShutdown,
-		CodespaceName:     cfg.CodespaceName,
-		LocalAddr:         cfg.LocalAddr(),
-		PoolSize:          cfg.PoolSize,
-		MaxActiveConns:    cfg.MaxActiveConns,
-		SessionStartedAt:  sessAt,
-		Uptime:            uptime,
-		LastError:         lastErr,
-		Auth:              auth,
-		Quota:             quota,
-		CanEditCodespace:  ctrlSt == CtrlStopped && !c.desiredRunning.Load() && !stoppingCS,
-		ConfigPath:        cfgPath,
-		StopPolicy:        NormalizeStopPolicy(uiCfg.StopPolicy),
-		RoutingProfile:    NormalizeRoutingProfile(uiCfg.RoutingProfile),
-		Theme:             NormalizeTheme(uiCfg.Theme),
-		ExportStatus:      c.LastExportStatus(),
-		StoppingCodespace: stoppingCS,
-		TimerActive:       timerActive,
-		TimerRemainingSec: timerRemSec,
-		TimerAction:       timerAction,
+		BuildVersion:             BuildVersion,
+		TransportSettings:        transport,
+		TransportRestartRequired: restart,
+		State:                    ctrlSt,
+		SupervisorState:          StateShutdown,
+		CodespaceName:            cfg.CodespaceName,
+		LocalAddr:                cfg.LocalAddr(),
+		PoolSize:                 cfg.PoolSize,
+		MaxActiveConns:           cfg.MaxActiveConns,
+		SessionStartedAt:         sessAt,
+		Uptime:                   uptime,
+		LastError:                lastErr,
+		Auth:                     auth,
+		Quota:                    quota,
+		CanEditCodespace:         ctrlSt == CtrlStopped && !c.desiredRunning.Load() && !stoppingCS,
+		ConfigPath:               cfgPath,
+		StopPolicy:               NormalizeStopPolicy(uiCfg.StopPolicy),
+		RoutingProfile:           NormalizeRoutingProfile(uiCfg.RoutingProfile),
+		Theme:                    NormalizeTheme(uiCfg.Theme),
+		ExportStatus:             c.LastExportStatus(),
+		StoppingCodespace:        stoppingCS,
+		TimerActive:              timerActive,
+		TimerRemainingSec:        timerRemSec,
+		TimerAction:              timerAction,
 	}
 
 	// Wait-free GitHubGuard shadow snapshot (0 mutexes).
@@ -2731,6 +2974,11 @@ func (c *SessionController) publishSnapshotNow() {
 	sup := c.activeSup.Load()
 	if sup != nil {
 		snap.SupervisorState = sup.AtomicState()
+		if backend, ok := sup.deps.backend.(*bridgeChildBackend); ok && backend.bridge != nil {
+			if status := backend.bridge.status.Load(); status != nil {
+				snap.TransportStatus = *status
+			}
+		}
 		if ba := sup.AtomicBoundLocalAddr(); ba != "" {
 			snap.LocalAddr = ba
 		}
@@ -2778,7 +3026,7 @@ func (c *SessionController) publishSnapshotNow() {
 func uiSnapshotsEqual(a, b UISnapshot) bool {
 	if a.State != b.State ||
 		a.SupervisorState != b.SupervisorState ||
-		a.CodespaceName != b.CodespaceName ||
+		a.CodespaceName != b.CodespaceName || a.TransportStatus != b.TransportStatus ||
 		a.LocalAddr != b.LocalAddr ||
 		a.PoolSize != b.PoolSize ||
 		a.HealthyWorkers != b.HealthyWorkers ||
@@ -2811,6 +3059,7 @@ func uiSnapshotsEqual(a, b UISnapshot) bool {
 		a.CanEditCodespace != b.CanEditCodespace ||
 		a.ConfigPath != b.ConfigPath ||
 		a.StopPolicy != b.StopPolicy ||
+		a.TransportSettings != b.TransportSettings || a.TransportRestartRequired != b.TransportRestartRequired ||
 		a.RoutingProfile != b.RoutingProfile ||
 		a.Theme != b.Theme ||
 		a.StickyAnchorID != b.StickyAnchorID ||
@@ -2837,16 +3086,45 @@ func uiSnapshotsEqual(a, b UISnapshot) bool {
 // Default Subprocess Runners & Pure Parsers
 // -----------------------------------------------------------------------------
 
-// defaultRunInteractiveGH spawns gh.exe directly (never cmd.exe) inside a dedicated console
-// window (CREATE_NEW_CONSOLE, Stdin/Stdout/Stderr = nil) contained in a ProcessJob so closing
-// NetShaper kills any lingering interactive auth console and its child tree immediately.
-func defaultRunInteractiveGH(ctx context.Context, args ...string) (int, error) {
-	cmd := exec.CommandContext(ctx, "gh", args...)
-	configureInteractiveConsoleCmd(cmd)
-	cmd.Stdin = nil
-	cmd.Stdout = nil
-	cmd.Stderr = nil
+// Only the bounded device-code parser receives browser authorization output.
+type authPromptKey struct{}
+type authPromptWriter struct {
+	tail []byte
+	show func(string)
+}
 
+var devicePattern = regexp.MustCompile(`(?i)one.time code[: ]+([A-Z0-9]{4}-[A-Z0-9]{4})\b`)
+
+func (w *authPromptWriter) Write(p []byte) (int, error) {
+	n := len(p)
+	for len(p) > 0 {
+		k := min(len(p), 128)
+		w.tail = append(w.tail, p[:k]...)
+		p = p[k:]
+		if m := devicePattern.FindSubmatch(w.tail); m != nil && w.show != nil {
+			w.show(string(m[1]))
+			w.show = nil
+		}
+		if len(w.tail) > 128 {
+			w.tail = append(w.tail[:0], w.tail[len(w.tail)-128:]...)
+		}
+	}
+	return n, nil
+}
+func defaultRunInteractiveGH(ctx context.Context, args ...string) (int, error) {
+	if len(args) == 2 && args[0] == "auth" && args[1] == "login" {
+		args = append(args, "--hostname", "github.com", "--web")
+	}
+	cmd := hiddenCommand(ctx, "gh", args...)
+	show, _ := ctx.Value(authPromptKey{}).(func(string))
+	if show != nil {
+		defer show("")
+	}
+	output := &authPromptWriter{show: show}
+	cmd.Stdout = output
+	cmd.Stderr = output
+	cmd.WaitDelay = time.Second
+	cmd.Env = append(cmd.Environ(), "NO_COLOR=1", "GH_PROMPT_DISABLED=1")
 	job, jobErr := NewProcessJob()
 	if err := cmd.Start(); err != nil {
 		if jobErr == nil && job != nil {
@@ -2864,7 +3142,7 @@ func defaultRunInteractiveGH(ctx context.Context, args ...string) (int, error) {
 	}
 	doneCh := make(chan struct{})
 	if jobErr == nil && job != nil && cmd.Process != nil {
-		_ = job.Assign(cmd.Process.Pid)
+		_, _ = assignOwnedProcess(job, cmd.Process)
 		defer closeJob()
 		go func() {
 			select {
@@ -2890,9 +3168,7 @@ func defaultRunInteractiveGH(ctx context.Context, args ...string) (int, error) {
 
 // defaultRunSilentGH executes a bounded hidden gh CLI query (CREATE_NO_WINDOW + ProcessJob).
 func defaultRunSilentGH(ctx context.Context, args ...string) (string, string, int, error) {
-	cmd := exec.CommandContext(ctx, "gh", args...)
-	ConfigureChildCmd(cmd)
-	configureHiddenCmd(cmd)
+	cmd := hiddenCommand(ctx, "gh", args...)
 
 	var outBuf, errBuf bytes.Buffer
 	cmd.Stdout = &outBuf
@@ -2903,7 +3179,7 @@ func defaultRunSilentGH(ctx context.Context, args ...string) (string, string, in
 		if jobErr == nil && job != nil {
 			_ = job.Close()
 		}
-		return "", "", -1, err
+		return "", "", -1, &preNetworkLaunchError{cause: err}
 	}
 	var closeOnce sync.Once
 	closeJob := func() {
@@ -2915,7 +3191,7 @@ func defaultRunSilentGH(ctx context.Context, args ...string) (string, string, in
 	}
 	doneCh := make(chan struct{})
 	if jobErr == nil && job != nil && cmd.Process != nil {
-		_ = job.Assign(cmd.Process.Pid)
+		_, _ = assignOwnedProcess(job, cmd.Process)
 		defer closeJob()
 		go func() {
 			select {
@@ -3353,14 +3629,14 @@ func LookupUIHelp(key string) (UIHelpEntry, bool) {
 // FormatTrayTooltip formats a concise Windows system-tray tooltip (<= 120 UTF-16 chars)
 // including live upload/download speeds when connected.
 func FormatTrayTooltip(snap UISnapshot) string {
-	tip := fmt.Sprintf("NetShaper v7.0 — %s", snap.State)
+	tip := fmt.Sprintf("NetShaper %s â€” %s", BuildVersion, snap.State)
 	if snap.State == CtrlRunning || snap.State == CtrlDegraded {
 		if snap.LatencyP50MS > 0 {
-			tip = fmt.Sprintf("NetShaper — %s | ↑%s ↓%s | %.0fms (%d/%d)",
+			tip = fmt.Sprintf("NetShaper â€” %s | â†‘%s â†“%s | %.0fms (%d/%d)",
 				snap.State, FormatSpeedShort(snap.SpeedUpBPS), FormatSpeedShort(snap.SpeedDownBPS),
 				snap.LatencyP50MS, snap.HealthyWorkers, snap.PoolSize)
 		} else {
-			tip = fmt.Sprintf("NetShaper — %s | ↑%s ↓%s (%d/%d)",
+			tip = fmt.Sprintf("NetShaper â€” %s | â†‘%s â†“%s (%d/%d)",
 				snap.State, FormatSpeedShort(snap.SpeedUpBPS), FormatSpeedShort(snap.SpeedDownBPS),
 				snap.HealthyWorkers, snap.PoolSize)
 		}
@@ -3480,49 +3756,55 @@ type UIWorkerIPC struct {
 
 // UISnapshotIPC is the JSON wire representation of a UISnapshot pushed to the UI frontend.
 type UISnapshotIPC struct {
-	State               string        `json:"state"`
-	Theme               string        `json:"theme"`
-	ProxyAddr           string        `json:"proxyAddr"`
-	UptimeSec           int64         `json:"uptimeSec"`
-	RoutingProfile      string        `json:"routingProfile"`
-	RoutingMode         string        `json:"routingMode"`
-	PrimaryTunnelID     string        `json:"primaryTunnelId"`
-	StickyAnchorID      string        `json:"stickyAnchorId"`
-	ActiveTunnelID      string        `json:"activeTunnelId"`
-	HealthyWorkers      int           `json:"healthyWorkers"`
-	TotalWorkers        int           `json:"totalWorkers"`
-	ActiveStreams       int           `json:"activeStreams"`
-	AvgRttMs            int64         `json:"avgRttMs"`
-	TxBytes             uint64        `json:"txBytes"`
-	RxBytes             uint64        `json:"rxBytes"`
-	TxBps               float64       `json:"txBps"`
-	RxBps               float64       `json:"rxBps"`
-	APIUsed5m           int           `json:"apiUsed5m"`
-	APILimit5m          int           `json:"apiLimit5m"`
-	APIUsed1h           int           `json:"apiUsed1h"`
-	APILimit1h          int           `json:"apiLimit1h"`
-	GitHubUser          string        `json:"githubUser"`
-	CodespaceName       string        `json:"codespaceName"`
-	CanEditCodespace    bool          `json:"canEditCodespace"`
-	StopPolicy          string        `json:"stopPolicy"`
-	QuotaStatus         string        `json:"quotaStatus"`
-	QuotaChecking       bool          `json:"quotaChecking"`
-	ExportStatus        string        `json:"exportStatus"`
-	StatusDetail        string        `json:"statusDetail"`
-	Workers             []UIWorkerIPC `json:"workers"`
-	MaxActiveConns      int           `json:"maxActiveConns"`
-	UnderlayMs          int64         `json:"underlayMs"`
-	GuardThrottleWaitMs int64         `json:"guardThrottleWaitMs"`
-	GuardThrottleReason string        `json:"guardThrottleReason"`
-	GuardThrottleWindow string        `json:"guardThrottleWindow"`
-	QuotaChecked        bool          `json:"quotaChecked"`
-	QuotaCodespaceState string        `json:"quotaCodespaceState"`
-	QuotaMachine        string        `json:"quotaMachine"`
-	QuotaHoursText      string        `json:"quotaHoursText"`
-	QuotaError          string        `json:"quotaError"`
-	TimerActive         bool          `json:"timerActive"`
-	TimerRemainingSec   int64         `json:"timerRemainingSec"`
-	TimerAction         string        `json:"timerAction"`
+	TransportStatus          string              `json:"transportStatus,omitempty"`
+	DeviceCode               string              `json:"deviceCode,omitempty"`
+	TransportSettings        UITransportSettings `json:"transportSettings"`
+	TransportRestartRequired bool                `json:"transportRestartRequired"`
+	BuildVersion             string              `json:"buildVersion"`
+	State                    string              `json:"state"`
+	Theme                    string              `json:"theme"`
+	ProxyAddr                string              `json:"proxyAddr"`
+	UptimeSec                int64               `json:"uptimeSec"`
+	RoutingProfile           string              `json:"routingProfile"`
+	RoutingMode              string              `json:"routingMode"`
+	PrimaryTunnelID          string              `json:"primaryTunnelId"`
+	StickyAnchorID           string              `json:"stickyAnchorId"`
+	ActiveTunnelID           string              `json:"activeTunnelId"`
+	HealthyWorkers           int                 `json:"healthyWorkers"`
+	TotalWorkers             int                 `json:"totalWorkers"`
+	ActiveStreams            int                 `json:"activeStreams"`
+	AvgRttMs                 int64               `json:"avgRttMs"`
+	TxBytes                  uint64              `json:"txBytes"`
+	RxBytes                  uint64              `json:"rxBytes"`
+	TxBps                    float64             `json:"txBps"`
+	RxBps                    float64             `json:"rxBps"`
+	APIUsed5m                int                 `json:"apiUsed5m"`
+	APILimit5m               int                 `json:"apiLimit5m"`
+	APIUsed1h                int                 `json:"apiUsed1h"`
+	APILimit1h               int                 `json:"apiLimit1h"`
+	GitHubUser               string              `json:"githubUser"`
+	CodespaceName            string              `json:"codespaceName"`
+	HasCodespace             bool                `json:"hasCodespace"`
+	CanEditCodespace         bool                `json:"canEditCodespace"`
+	StopPolicy               string              `json:"stopPolicy"`
+	QuotaStatus              string              `json:"quotaStatus"`
+	QuotaChecking            bool                `json:"quotaChecking"`
+	ExportStatus             string              `json:"exportStatus"`
+	StatusDetail             string              `json:"statusDetail"`
+	Workers                  []UIWorkerIPC       `json:"workers"`
+	MaxActiveConns           int                 `json:"maxActiveConns"`
+	UnderlayMs               int64               `json:"underlayMs"`
+	GuardThrottleWaitMs      int64               `json:"guardThrottleWaitMs"`
+	GuardThrottleReason      string              `json:"guardThrottleReason"`
+	GuardThrottleWindow      string              `json:"guardThrottleWindow"`
+	QuotaChecked             bool                `json:"quotaChecked"`
+	QuotaCodespaceState      string              `json:"quotaCodespaceState"`
+	QuotaMachine             string              `json:"quotaMachine"`
+	QuotaHoursText           string              `json:"quotaHoursText"`
+	QuotaError               string              `json:"quotaError"`
+	TimerActive              bool                `json:"timerActive"`
+	TimerRemainingSec        int64               `json:"timerRemainingSec"`
+	TimerAction              string              `json:"timerAction"`
 }
 
 // UILogLineIPC is the JSON wire representation of one terminal log line.
@@ -3565,7 +3847,7 @@ func formatQuotaMachineShort(q QuotaInfo) string {
 		return ""
 	}
 	if q.CPUs > 0 && q.MemoryGB > 0 {
-		return fmt.Sprintf("%d vCPU · %d GB RAM", q.CPUs, q.MemoryGB)
+		return fmt.Sprintf("%d vCPU Â· %d GB RAM", q.CPUs, q.MemoryGB)
 	}
 	if q.CPUs > 0 {
 		return fmt.Sprintf("%d vCPU", q.CPUs)
@@ -3622,7 +3904,7 @@ func formatQuotaStatusIPC(q QuotaInfo) string {
 	if h := formatQuotaHoursIPC(q); h != "" {
 		parts = append(parts, h)
 	}
-	return strings.Join(parts, " · ")
+	return strings.Join(parts, " Â· ")
 }
 
 func formatStatusDetailIPC(snap UISnapshot) string {
@@ -3701,51 +3983,79 @@ func BuildSnapshotIPC(snap UISnapshot) UISnapshotIPC {
 	if uptimeSec < 0 {
 		uptimeSec = 0
 	}
-	return UISnapshotIPC{
-		State:               string(snap.State),
-		Theme:               NormalizeTheme(snap.Theme),
-		ProxyAddr:           snap.LocalAddr,
-		UptimeSec:           uptimeSec,
-		RoutingProfile:      NormalizeRoutingProfile(snap.RoutingProfile),
-		RoutingMode:         snap.RoutingMode,
-		PrimaryTunnelID:     snap.PrimaryTunnelID,
-		StickyAnchorID:      snap.StickyAnchorID,
-		ActiveTunnelID:      activeID,
-		HealthyWorkers:      snap.HealthyWorkers,
-		TotalWorkers:        totalWorkers,
-		ActiveStreams:       int(snap.ActiveConns),
-		AvgRttMs:            avgRttMs,
-		TxBytes:             snap.BytesUp,
-		RxBytes:             snap.BytesDown,
-		TxBps:               float64(snap.SpeedUpBPS),
-		RxBps:               float64(snap.SpeedDownBPS),
-		APIUsed5m:           snap.GuardCalls5Min,
-		APILimit5m:          apiLimit5m,
-		APIUsed1h:           snap.GuardCallsHour,
-		APILimit1h:          apiLimit1h,
-		GitHubUser:          snap.Auth.Username,
-		CodespaceName:       snap.CodespaceName,
-		CanEditCodespace:    snap.CanEditCodespace,
-		StopPolicy:          NormalizeStopPolicy(snap.StopPolicy),
-		QuotaStatus:         formatQuotaStatusIPC(snap.Quota),
-		QuotaChecking:       snap.Quota.Loading,
-		ExportStatus:        snap.ExportStatus,
-		StatusDetail:        formatStatusDetailIPC(snap),
-		Workers:             workers,
-		MaxActiveConns:      maxActiveConns,
-		UnderlayMs:          underlayMs,
-		GuardThrottleWaitMs: snap.GuardThrottleWaitMS,
-		GuardThrottleReason: snap.GuardThrottleReason,
-		GuardThrottleWindow: snap.GuardThrottleWindow,
-		QuotaChecked:        snap.Quota.Checked,
-		QuotaCodespaceState: snap.Quota.CodespaceState,
-		QuotaMachine:        formatQuotaMachineShort(snap.Quota),
-		QuotaHoursText:      formatQuotaHoursIPC(snap.Quota),
-		QuotaError:          formatQuotaErrorIPC(snap.Quota),
-		TimerActive:         snap.TimerActive,
-		TimerRemainingSec:   snap.TimerRemainingSec,
-		TimerAction:         snap.TimerAction,
+	transport := snap.TransportSettings
+	safeText := func(value string) string {
+		if value == "" {
+			return ""
+		}
+		clean, _ := telemetryPrivacy.ScrubString(value)
+		return clean
 	}
+	transport.DoHEndpoints = safeText(transport.DoHEndpoints)
+	return UISnapshotIPC{
+		TransportSettings:        transport,
+		TransportRestartRequired: snap.TransportRestartRequired,
+		BuildVersion:             snap.BuildVersion,
+		State:                    string(snap.State),
+		Theme:                    NormalizeTheme(snap.Theme),
+		ProxyAddr:                snap.LocalAddr,
+		UptimeSec:                uptimeSec,
+		RoutingProfile:           NormalizeRoutingProfile(snap.RoutingProfile),
+		RoutingMode:              snap.RoutingMode,
+		PrimaryTunnelID:          snap.PrimaryTunnelID,
+		StickyAnchorID:           snap.StickyAnchorID,
+		ActiveTunnelID:           activeID,
+		HealthyWorkers:           snap.HealthyWorkers,
+		TotalWorkers:             totalWorkers,
+		ActiveStreams:            int(snap.ActiveConns),
+		AvgRttMs:                 avgRttMs,
+		TxBytes:                  snap.BytesUp,
+		RxBytes:                  snap.BytesDown,
+		TxBps:                    float64(snap.SpeedUpBPS),
+		RxBps:                    float64(snap.SpeedDownBPS),
+		APIUsed5m:                snap.GuardCalls5Min,
+		APILimit5m:               apiLimit5m,
+		APIUsed1h:                snap.GuardCallsHour,
+		APILimit1h:               apiLimit1h,
+		GitHubUser:               snap.Auth.Username,
+		HasCodespace:             snap.CodespaceName != "" && snap.CodespaceName != DefaultCodespaceName,
+		CanEditCodespace:         snap.CanEditCodespace,
+		StopPolicy:               NormalizeStopPolicy(snap.StopPolicy),
+		QuotaStatus:              safeText(formatQuotaStatusIPC(snap.Quota)),
+		QuotaChecking:            snap.Quota.Loading,
+		ExportStatus:             snap.ExportStatus,
+		StatusDetail:             safeText(formatStatusDetailIPC(snap)),
+		Workers:                  workers,
+		MaxActiveConns:           maxActiveConns,
+		UnderlayMs:               underlayMs,
+		GuardThrottleWaitMs:      snap.GuardThrottleWaitMS,
+		GuardThrottleReason:      snap.GuardThrottleReason,
+		GuardThrottleWindow:      snap.GuardThrottleWindow,
+		QuotaChecked:             snap.Quota.Checked,
+		QuotaCodespaceState:      snap.Quota.CodespaceState,
+		QuotaMachine:             formatQuotaMachineShort(snap.Quota),
+		QuotaHoursText:           formatQuotaHoursIPC(snap.Quota),
+		QuotaError:               safeText(formatQuotaErrorIPC(snap.Quota)),
+		TimerActive:              snap.TimerActive,
+		TimerRemainingSec:        snap.TimerRemainingSec,
+		TimerAction:              snap.TimerAction,
+	}
+}
+
+// MarshalTrustedSnapshot is restricted to the embedded local view.
+func MarshalTrustedSnapshot(s UISnapshot, code *string) ([]byte, error) {
+	data := BuildSnapshotIPC(s)
+	if data.HasCodespace {
+		data.CodespaceName = s.CodespaceName
+	}
+	if code != nil {
+		data.DeviceCode = *code
+	}
+	data.TransportStatus = s.TransportStatus
+	return json.Marshal(struct {
+		Type string        `json:"type"`
+		Data UISnapshotIPC `json:"data"`
+	}{"snapshot", data})
 }
 
 // MarshalSnapshotIPC serializes snap as {"type":"snapshot","data":...}.
@@ -3766,7 +4076,7 @@ func MarshalLogDeltaIPC(lines []TerminalLine, reset bool, total uint64) ([]byte,
 	for _, l := range lines {
 		out = append(out, UILogLineIPC{
 			Seq:   l.Seq,
-			Text:  l.Text,
+			Text:  scrubDiagnostic(l.Text),
 			Level: logSeverityToLevel(l.Severity),
 			TS:    l.Timestamp,
 		})

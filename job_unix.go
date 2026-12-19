@@ -106,3 +106,7 @@ func IsProcessAlive(pid int) bool {
 	}
 	return true
 }
+
+func assignOwnedProcess(job ProcessJob, process *os.Process) (uint64, error) {
+	return 0, job.Assign(process.Pid)
+}

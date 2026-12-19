@@ -454,7 +454,7 @@ func TestUT23_OrthogonalNDJSONMetricsStream(t *testing.T) {
 		if r.Schema != metricsSchemaVersion {
 			t.Fatalf("UT-23 record %d bad schema %q", i, r.Schema)
 		}
-		if r.SessionID != "ut23-session" {
+		if !opaqueAlias.MatchString(r.SessionID) || r.SessionID != telemetryPrivacy.alias("ut23-session") {
 			t.Fatalf("UT-23 record %d bad session_id %q", i, r.SessionID)
 		}
 		if r.Stream != "conn" && r.Stream != "pool" {
@@ -675,7 +675,7 @@ func TestST12_MCIC12KneeBurstEnforcement(t *testing.T) {
 	wg.Wait()
 
 	if ok.Load() != clients {
-		t.Fatalf("ST-12 expected %d/%d transfers, got %d (violations=%d peak=%d)", clients, clients, ok.Load(), up.violations.Load(), up.peak.Load())
+		t.Fatalf("ST-12 expected %d/%d transfers, got %d (violations=%d peak=%d minGap=%s)", clients, clients, ok.Load(), up.violations.Load(), up.peak.Load(), up.MinSeenGap())
 	}
 	if up.violations.Load() != 0 {
 		t.Fatalf("ST-12 upstream shaping violations=%d > 0", up.violations.Load())
@@ -862,11 +862,11 @@ func TestUT25_AdaptivePMTU576CopyBufStepDown(t *testing.T) {
 // UT-26 (v6 consolidated): Persistent CodespaceStateCache TTL/Shutdown guard & 10s OpenSSH keepalive defaults.
 func TestUT26_PersistentCodespaceCacheAndSSHAlive10(t *testing.T) {
 	cfg := DefaultConfig()
-	if DefaultSSHAliveInterval != 10 || DefaultSSHAliveCountMax != 3 {
-		t.Fatalf("UT-26 expected SSH keepalive defaults 10/3, got %d/%d", DefaultSSHAliveInterval, DefaultSSHAliveCountMax)
+	if DefaultSSHAliveInterval != 14 || DefaultSSHAliveCountMax != 3 {
+		t.Fatalf("UT-26 expected SSH keepalive defaults 14/3, got %d/%d", DefaultSSHAliveInterval, DefaultSSHAliveCountMax)
 	}
 	args := strings.Join(BuildGHSSHArgs(cfg), " ")
-	if !strings.Contains(args, "-o ServerAliveInterval=10 -o ServerAliveCountMax=3") {
+	if !strings.Contains(args, "-o ServerAliveInterval=14 -o ServerAliveCountMax=3") {
 		t.Fatalf("UT-26 BuildGHSSHArgs missing sub-15s keepalive: %s", args)
 	}
 
@@ -1948,25 +1948,26 @@ func TestUT31_DynamicUnderlayBaselineNormalization(t *testing.T) {
 		t.Fatal("UT-31 expected Config.Validate() to reject GitHub host in UnderlayProbeTargets")
 	}
 
-	// 2. Local loopback TLS echo responder proves MeasureUnderlayBaseline works with 0 internet calls.
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("UT-31 listen: %v", err)
-	}
-	defer ln.Close()
-	go func() {
-		conn, aerr := ln.Accept()
-		if aerr != nil {
-			return
-		}
-		defer conn.Close()
-		var buf [256]byte
-		_, _ = conn.Read(buf[:])
-		time.Sleep(15 * time.Millisecond)
-		_, _ = conn.Write([]byte{0x16, 0x03, 0x03, 0x00, 0x02})
-	}()
-	rtt, usedTarget, err := MeasureUnderlayBaseline(context.Background(), []string{ln.Addr().String()}, 500*time.Millisecond)
-	if err != nil || usedTarget != ln.Addr().String() || rtt < 10*time.Millisecond {
+	// 2. The injected in-memory peer measures TLS wire RTT without the Windows accept backlog.
+	publicFixture := "93.184.216.34:443"
+	rtt, usedTarget, err := measureUnderlayBaseline(context.Background(), []string{publicFixture}, 500*time.Millisecond,
+		func(_ context.Context, _, target string) (net.Conn, error) {
+			if target != publicFixture {
+				return nil, fmt.Errorf("unexpected probe target %s", target)
+			}
+			conn, peer := net.Pipe()
+			go func() {
+				defer peer.Close()
+				_ = peer.SetDeadline(time.Now().Add(500 * time.Millisecond))
+				if _, err := io.CopyN(io.Discard, peer, int64(len(minimalTLSClientHelloProbe()))); err != nil {
+					return
+				}
+				time.Sleep(15 * time.Millisecond)
+				_, _ = peer.Write([]byte{0x16, 0x03, 0x03, 0x00, 0x02})
+			}()
+			return conn, nil
+		})
+	if err != nil || usedTarget != publicFixture || rtt < 10*time.Millisecond {
 		t.Fatalf("UT-31 local MeasureUnderlayBaseline failed: rtt=%s target=%q err=%v", rtt, usedTarget, err)
 	}
 
@@ -3643,24 +3644,19 @@ func TestST18_RapidStartStopSpamAndFullExit(t *testing.T) {
 				PortInspector: &mockPortInspector{},
 				GitHubGuard:   g,
 				BootPollDelay: 25 * time.Millisecond,
-				StartChild: func(ctx context.Context, cfg Config, stderr io.Writer) (*exec.Cmd, error) {
-					cur := activeSpawns.Add(1)
-					for {
-						prev := maxConcurrent.Load()
-						if cur <= prev || maxConcurrent.CompareAndSwap(prev, cur) {
-							break
-						}
+				NewJob: func() (ProcessJob, error) {
+					job, err := NewProcessJob()
+					if err != nil {
+						return nil, err
 					}
+					return &m1CountingJob{ProcessJob: job, active: &activeSpawns, peak: &maxConcurrent}, nil
+				},
+				StartChild: func(ctx context.Context, cfg Config, stderr io.Writer) (*exec.Cmd, error) {
 					cmd := newHelperCmd("sleep_alive")
 					cmd.Stderr = stderr
 					if err := cmd.Start(); err != nil {
-						activeSpawns.Add(-1)
 						return nil, err
 					}
-					go func() {
-						_ = cmd.Wait()
-						activeSpawns.Add(-1)
-					}()
 					return cmd, nil
 				},
 				ProbeFunc: func(ctx context.Context, addr, target string, timeout time.Duration) (time.Duration, error) {
@@ -4108,8 +4104,8 @@ func TestST21_V7FullStaticAndContractIntegrityGate(t *testing.T) {
 	if eff5, eff60 := cfg.EffectiveGitHubBudgets(); eff5 != 25 || eff60 != 100 {
 		t.Fatalf("ST-21 v7.1 PoolSize=3 effective GitHub budgets drifted: 5m=%d 1h=%d, want 25/100", eff5, eff60)
 	}
-	if cfg.PMTU576CopyBufSize != 8*1024 || cfg.TCPKeepAlivePeriod != 8*time.Second ||
-		cfg.SSHServerAliveInterval != 10 || cfg.SSHServerAliveCountMax != 3 {
+	if cfg.PMTU576CopyBufSize != 8*1024 || cfg.TCPKeepAlivePeriod != 14*time.Second ||
+		cfg.SSHServerAliveInterval != 14 || cfg.SSHServerAliveCountMax != 3 {
 		t.Fatalf("ST-21 v6.4 PMTU/keepalive defaults drifted")
 	}
 	if cfg.GitHubMaxCallsPer5Min != 18 || cfg.GitHubMaxCallsPerHour != 80 || cfg.GitHubMinCallSpacing != 2*time.Second ||
@@ -5710,11 +5706,18 @@ func TestST22_CellularHell64ChMixedChaosAndSpikeSoak(t *testing.T) {
 		_ = c.Close()
 	}
 
-	// 3. Inject 4,250ms TunnelDegraded slow-lane on tunnel-2 -> verify eviction + recovery back to 2/2.
+	// 3. Inject high RTT while existing streams carry traffic, then restore ordinary RTT.
 	injectW2Degrade.Store(true)
-	waitUntil(t, 5*time.Second, "ST-22 TunnelDegraded tunnel-2 evicted and recovered 2/2 HEALTHY", func() bool {
+	waitUntil(t, 5*time.Second, "ST-22 congested worker diverts new traffic", func() bool {
 		snap := sup.PoolSnapshot()
-		return snap.SlowLaneEvictions >= 1 && w2Spawns.Load() >= 2 && snap.HealthyWorkers == 2 && snap.DegradedWorkers == 0
+		return snap.DegradedWorkers == 1 && snap.Workers[1].SlowLaneDegraded
+	})
+	if snap := sup.PoolSnapshot(); snap.SlowLaneEvictions != 0 || w2Spawns.Load() != 1 {
+		t.Fatalf("ST-22 live worker was replaced: evictions=%d launches=%d", snap.SlowLaneEvictions, w2Spawns.Load())
+	}
+	injectW2Degrade.Store(false)
+	waitUntil(t, 5*time.Second, "ST-22 recovered 2/2 HEALTHY", func() bool {
+		return sup.PoolSnapshot().HealthyWorkers == 2
 	})
 
 	// 4. Mid-run failover: kill tunnel-1 while firing fresh transfers and verify 2/2 self-healing.
@@ -6098,7 +6101,7 @@ func TestWinS1_02_SingleErrorImmunityAndBlackholeRescueOverride(t *testing.T) {
 		t.Fatalf("WinS1-02 single error wrongly evicted active stream: ev=%d triggered=%v", ev, w2.IsEvictionTriggered())
 	}
 
-	// k=2 (0.2775) -> between 0.20 and 0.35; k=3 (0.385875 >= 0.35) -> overrides shield despite recent bytes!
+	// Three errors mark the legacy error signal. Verified progress still protects the lease.
 	w2.RecordStreamError()
 	if er := w2.StreamErrorRate(); er < 0.277 || er > 0.278 {
 		t.Fatalf("WinS1-02 expected E_2=0.2775, got %.4f", er)
@@ -6113,6 +6116,10 @@ func TestWinS1_02_SingleErrorImmunityAndBlackholeRescueOverride(t *testing.T) {
 	if !w2.IsStreamBlackholed(simNow, 45*time.Second, 0.35) {
 		t.Fatal("WinS1-02 expected E_3=0.3859 >= 0.35 blackhole override")
 	}
+	if ev := pool.CheckSlowLaneEviction(simNow); ev != 0 || w2.IsEvictionTriggered() {
+		t.Fatal("WinS1-02 error rate evicted a worker with verified recent WAN progress")
+	}
+	simNow = simNow.Add(31 * time.Second)
 	if ev := pool.CheckSlowLaneEviction(simNow); ev != 1 || !w2.IsEvictionTriggered() {
 		t.Fatalf("WinS1-02 expected immediate blackhole error rescue eviction, got ev=%d triggered=%v", ev, w2.IsEvictionTriggered())
 	}
@@ -8488,6 +8495,21 @@ func TestWinS3_04_ConcurrentFloodRotateAndExportNTFSStress(t *testing.T) {
 // WinS3-05: Smart 2500-line ring (3000 events -> Len 2500, TotalAppended 3000, TerminalRingCapacity==500 preserved),
 // zero-alloc SnapshotInto, scroll-anchor math (+15 lines -> same visible row), hitTest z-order,
 // and post-Stop offline export via SessionController.
+func TestWinS3_05SnapshotAllocs(t *testing.T) {
+	if os.Getenv("NETSHAPER_TEST_ALLOC_ONLY") != "1" {
+		t.Skip("allocation measurement runs in an isolated test subprocess")
+	}
+	ring := NewSmartTerminalBuffer(nil)
+	now := time.Now()
+	for range TerminalSmartCapacity {
+		ring.AppendAt(now, LogInfo, "allocation fixture")
+	}
+	scratch := make([]TerminalLine, 0, TerminalSmartCapacity)
+	if allocs := testing.AllocsPerRun(20, func() { scratch = ring.SnapshotInto(scratch) }); allocs != 0 {
+		t.Fatalf("SnapshotInto allocated %v times, want 0", allocs)
+	}
+}
+
 func TestWinS3_05_Smart2500RingScrollAnchorAndPostStopOfflineExport(t *testing.T) {
 	baseG := runtime.NumGoroutine()
 
@@ -8574,10 +8596,18 @@ func TestWinS3_05_Smart2500RingScrollAnchorAndPostStopOfflineExport(t *testing.T
 	if len(scratch) != 2500 || scratch[0].Seq != 501 || scratch[2499].Seq != 3000 {
 		t.Fatalf("WinS3-05 smart snapshot bounds wrong: len=%d first=%d last=%d", len(scratch), scratch[0].Seq, scratch[len(scratch)-1].Seq)
 	}
-	if allocs := testing.AllocsPerRun(20, func() {
-		scratch = smart.SnapshotInto(scratch)
-	}); allocs != 0 {
-		t.Fatalf("WinS3-05 SmartTerminalBuffer.SnapshotInto allocated %v times, want 0", allocs)
+	// AllocsPerRun reads process-wide counters. Isolate the allocation assertion
+	// from controller, socket, and archive goroutines in the integration suite.
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	allocCtx, cancelAllocs := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancelAllocs()
+	allocCheck := exec.CommandContext(allocCtx, exe, "-test.run=^TestWinS3_05SnapshotAllocs$")
+	allocCheck.Env = append(allocCheck.Environ(), "NETSHAPER_TEST_ALLOC_ONLY=1", "GORACE=atexit_sleep_ms=0")
+	if out, err := allocCheck.CombinedOutput(); err != nil {
+		t.Fatalf("WinS3-05 snapshot allocation check failed: %v: %s", err, out)
 	}
 
 	// 2. Scroll-anchor math (+15 new lines -> identical visible window) + hitTest z-order.

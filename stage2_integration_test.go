@@ -416,15 +416,8 @@ func TestStage2_IT01_ShadowPromotionRaceAndActivePortsSweep(t *testing.T) {
 	cancel()
 	sup.executeOrderedShutdown()
 
-	foundTermed := false
-	for _, pid := range inspector.TerminatedCopy() {
-		if pid == 77441 {
-			foundTermed = true
-			break
-		}
-	}
-	if !foundTermed {
-		t.Fatalf("IT2-01 expected CleanTargetPorts to sweep shadowPort=%d (pid 77441), termed=%v", shadowRelay.Port(), inspector.TerminatedCopy())
+	if killed := inspector.TerminatedCopy(); len(killed) != 0 {
+		t.Fatalf("IT2-01: foreign PIDs terminated: %v", killed)
 	}
 
 	_ = logger.Close()

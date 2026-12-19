@@ -860,16 +860,18 @@ func TestStage1_IT05_FullStackTLSProbeRejectionAndSafeLogRotation(t *testing.T) 
 		t.Fatalf("IT-05 expected >= 200 lines before rotation fault, got %d", beforeLines)
 	}
 
-	logger.openFileFn = func(name string, flag int, perm os.FileMode) (*os.File, error) {
+	openFault := func(name string, flag int, perm os.FileMode) (*os.File, error) {
 		return nil, errors.New("injected open fault")
 	}
+	logger.openFileFn.Store(&openFault)
 	if err := logger.RotateNow(); err == nil {
 		t.Fatal("IT-05 expected RotateNow error on OpenFile fault")
 	}
-	logger.openFileFn = os.OpenFile
-	logger.compressFn = func(stagingPath, gzTmpPath string) (int64, error) {
+	logger.openFileFn.Store(nil)
+	compressFault := func(stagingPath, gzTmpPath string) (int64, error) {
 		return 0, errors.New("injected gzip fault")
 	}
+	logger.compressFn.Store(&compressFault)
 	if err := logger.RotateNow(); err == nil {
 		t.Fatal("IT-05 expected RotateNow error on gzip fault")
 	}

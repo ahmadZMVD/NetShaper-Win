@@ -10,12 +10,17 @@ import (
 )
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "--version" {
+		fmt.Println(BuildVersion)
+		return
+	}
 	log.SetFlags(log.Ltime | log.Lmicroseconds)
 
 	cfg, err := ParseConfig(os.Args[1:])
 	if err != nil {
-		log.Fatalf("[Fatal] Invalid configuration: %v", err)
+		log.Fatal("[Fatal] Invalid configuration")
 	}
+	telemetryPrivacy.RegisterSecretLiteral(cfg.CodespaceName)
 	if cfg.CodespaceCachePath == "" {
 		cfg.CodespaceCachePath = DefaultCodespaceStateCachePath()
 	}
@@ -24,7 +29,7 @@ func main() {
 	// WatchStdinForQuit is NEVER started in GUI mode where os.Stdin is NUL/EOF under -H=windowsgui.
 	if !cfg.Headless {
 		if err := RunPlatformUI(cfg); err != nil {
-			log.Fatalf("[Fatal] UI exited with error: %v", err)
+			log.Fatal("[Fatal] UI startup or shutdown failed")
 		}
 		// Guaranteed full OS process termination after Win32 message loop, GDI+ shutdown,
 		// JobObject child teardown, and single-instance mutex release have all completed.
@@ -35,15 +40,16 @@ func main() {
 }
 
 func runHeadlessCLI(cfg Config) {
+	max5, maxHour := cfg.EffectiveGitHubBudgets()
 	if cfg.PoolSize > DefaultRecommendedMaxPoolSize {
 		log.Printf("[Warn] PoolSize=%d exceeds recommended WAN/GitHub WAF sweet spot (2..%d); ensure GitHub API budget (%d/5m, %d/hr) is respected.",
-			cfg.PoolSize, DefaultRecommendedMaxPoolSize, cfg.GitHubMaxCallsPer5Min, cfg.GitHubMaxCallsPerHour)
+			cfg.PoolSize, DefaultRecommendedMaxPoolSize, max5, maxHour)
 	}
 
-	logPath := ResolveLogPath(cfg.LogFile)
-	eventLogger, err := NewEventLogger(logPath)
+	logPath, archive := resolveArchiveLogConfig(cfg)
+	eventLogger, err := NewEventLoggerWithArchive(logPath, archive)
 	if err != nil {
-		log.Fatalf("[Fatal] Unable to open persistent log %q: %v", logPath, err)
+		log.Fatal("[Fatal] Unable to open persistent log")
 	}
 
 	var metricsEmitter *MetricsEmitter
@@ -51,7 +57,7 @@ func runHeadlessCLI(cfg Config) {
 		metricsPath := ResolveLogPath(cfg.MetricsFile)
 		metricsEmitter, err = NewMetricsEmitter(metricsPath, eventLogger.SessionID())
 		if err != nil {
-			log.Printf("[Warn] Unable to open orthogonal metrics stream %q: %v (continuing without NDJSON metrics)", metricsPath, err)
+			log.Print("[Warn] Unable to open metrics stream")
 		}
 	}
 
@@ -61,12 +67,12 @@ func runHeadlessCLI(cfg Config) {
 		OnStateChange: func(from, to SupervisorState) {
 			log.Printf("[Supervisor] %s -> %s", from, to)
 			if to == StateHealthy && from != StateDegraded {
-				log.Printf("[System] NetShaper v7.0 HEALTHY on %s | Pool=%d workers (ports %v, <=%d/worker, <=%d global SSH channels, queue=%d/%s, pace=%s) | Idle=%s (Stalled=%s, Stream=%s/%s) | KeepAlive=%s | Hysteresis=%s | APIGuard=%d/5m,%d/hr (spacing=%s)",
-					cfg.LocalAddr(), cfg.PoolSize, cfg.PoolPorts(), cfg.PerTunnelMaxConns, cfg.MaxActiveConns,
+				log.Printf("[System] NetShaper %s HEALTHY on %s | Pool=%d workers (ports %v, <=%d/worker, <=%d global SSH channels, queue=%d/%s, pace=%s) | Idle=%s (Stalled=%s, Stream=%s/%s) | KeepAlive=%s | Hysteresis=%s | APIGuard=%d/5m,%d/hr (spacing=%s)",
+					BuildVersion, cfg.LocalAddr(), cfg.PoolSize, cfg.PoolPorts(), cfg.PerTunnelMaxConns, cfg.MaxActiveConns,
 					cfg.MaxQueuedConns, cfg.SemaphoreWaitTimeout, cfg.DialPaceInterval,
 					cfg.IdleTimeout, cfg.PressureIdleTimeout, cfg.StreamingIdleTimeout, cfg.StreamingPressureIdleTimeout,
 					cfg.TCPKeepAlivePeriod, cfg.HysteresisDwellWindow,
-					cfg.GitHubMaxCallsPer5Min, cfg.GitHubMaxCallsPerHour, cfg.GitHubMinCallSpacing)
+					max5, maxHour, cfg.GitHubMinCallSpacing)
 				log.Println("==================================================")
 				log.Println("  PRESS 'q' OR 'Ctrl+C' FOR SAFE BOUNDED SHUTDOWN")
 				log.Println("==================================================")
@@ -74,38 +80,34 @@ func runHeadlessCLI(cfg Config) {
 		},
 	})
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	sigCh := make(chan os.Signal, 2)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	signalCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+	ctx, cancel := context.WithCancel(signalCtx)
+	inputDone := make(chan struct{})
 	go func() {
-		sig := <-sigCh
-		fmt.Printf("\n[System] Received signal %v. Initiating ordered bounded shutdown...\n", sig)
-		sup.RequestShutdown(fmt.Sprintf("signal:%v", sig))
-		cancel()
+		defer close(inputDone)
+		watchHeadlessInput(ctx, os.Stdin, func() {
+			sup.RequestShutdown("stdin_q")
+			cancel()
+		})
 	}()
 
-	// WatchStdinForQuit runs ONLY in --headless CLI mode.
-	go WatchStdinForQuit(os.Stdin, func() {
-		fmt.Println("\n[System] 'q' pressed. Initiating ordered bounded shutdown...")
-		sup.RequestShutdown("stdin_q")
-		cancel()
-	})
-
-	log.Printf("[System] NetShaper v7.0 headless mode starting | Codespace=%s | Local=%s | Pool=%d (%v) | GlobalCap=%d | PerTunnelCap=%d | DialPace=%s | Queue=%d/%s | Idle=%s/%s Stream=%s/%s | KA=%s | SSHAlive=%dsx%d | Buf=%dB (PMTU576Safe=%v:%dB) | Underlay=%s | Hysteresis=%s | SlowEvict=%.1fx/%s | APIGuard=%d/5m,%d/hr (%s) | Log=%s | Metrics=%s",
-		cfg.CodespaceName, cfg.LocalAddr(), cfg.PoolSize, cfg.PoolPorts(),
+	log.Printf("[System] NetShaper %s headless mode starting | Local=%s | Pool=%d (%v) | GlobalCap=%d | PerTunnelCap=%d | DialPace=%s | Queue=%d/%s | Idle=%s/%s Stream=%s/%s | KA=%s | SSHAlive=%dsx%d | Buf=%dB (PMTU576Safe=%v:%dB) | Underlay=%s | Hysteresis=%s | SlowEvict=%.1fx/%s | APIGuard=%d/5m,%d/hr (%s)",
+		BuildVersion, cfg.LocalAddr(), cfg.PoolSize, cfg.PoolPorts(),
 		cfg.MaxActiveConns, cfg.PerTunnelMaxConns, cfg.DialPaceInterval, cfg.MaxQueuedConns, cfg.SemaphoreWaitTimeout,
 		cfg.IdleTimeout, cfg.PressureIdleTimeout, cfg.StreamingIdleTimeout, cfg.StreamingPressureIdleTimeout,
 		cfg.TCPKeepAlivePeriod, cfg.SSHServerAliveInterval, cfg.SSHServerAliveCountMax,
 		cfg.CopyBufferSize, cfg.PMTU576SafeMode, cfg.PMTU576CopyBufSize,
 		cfg.UnderlayProbeInterval, cfg.HysteresisDwellWindow, cfg.SlowLaneEvictRatio, cfg.SlowLaneEvictWindow,
-		cfg.GitHubMaxCallsPer5Min, cfg.GitHubMaxCallsPerHour, cfg.GitHubMinCallSpacing,
-		logPath, cfg.MetricsFile)
+		max5, maxHour, cfg.GitHubMinCallSpacing)
 
-	if err := sup.Run(ctx); err != nil {
-		log.Printf("[Error] Supervisor exited with error: %v", err)
+	runErr := sup.Run(ctx)
+	cancel()
+	<-inputDone
+	if err := runErr; err != nil {
+		safe, _ := telemetryPrivacy.ScrubString(err.Error())
+		log.Printf("[Error] Supervisor exited: %s", safe)
 		os.Exit(1)
 	}
-	log.Println("[System] NetShaper v7.0 shutdown complete.")
+	log.Printf("[System] NetShaper %s shutdown complete.", BuildVersion)
 }

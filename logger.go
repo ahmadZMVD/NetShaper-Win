@@ -52,10 +52,13 @@ type LogExportStats struct {
 
 // LogRecord represents a single append-only JSONL telemetry record.
 type LogRecord struct {
-	Timestamp string         `json:"ts"`
-	SessionID string         `json:"session_id"`
-	Event     string         `json:"event"`
-	Fields    map[string]any `json:"fields,omitempty"`
+	Timestamp      string         `json:"ts"`
+	SessionID      string         `json:"session_id"`
+	Event          string         `json:"event"`
+	PrivacyVersion int            `json:"privacy_version"`
+	BuildVersion   string         `json:"build_version"`
+	RedactedCount  int            `json:"redacted_count,omitempty"`
+	Fields         map[string]any `json:"fields,omitempty"`
 }
 
 type flushReq struct {
@@ -120,13 +123,27 @@ type logBundleManifest struct {
 // with optional bounded file rotation, gzip archival, FIFO pruning, and secret redaction.
 // l.ch is intentionally never closed; shutdown is coordinated via quitCh so concurrent
 // Log() + Close() calls can never panic with "send on closed channel".
+type telemetryFile interface {
+	io.Writer
+	Stat() (os.FileInfo, error)
+	Sync() error
+	Close() error
+}
+
 type EventLogger struct {
 	sessionID string
 	logPath   string
 	archive   LogArchiveConfig
 
-	file        *os.File
-	activeBytes int64
+	file          telemetryFile
+	activeBytes   int64
+	metricStream  bool
+	producerMu    sync.RWMutex
+	accepted      atomic.Uint64
+	persisted     atomic.Uint64
+	failed        atomic.Uint64
+	writeErrors   atomic.Uint64
+	firstWriteErr atomic.Pointer[error]
 
 	ch       chan LogRecord
 	flushCh  chan flushReq
@@ -146,9 +163,9 @@ type EventLogger struct {
 
 	archiveMu sync.Mutex
 
-	openFileFn func(name string, flag int, perm os.FileMode) (*os.File, error)
+	openFileFn atomic.Pointer[func(string, int, os.FileMode) (*os.File, error)]
 	renameFn   func(oldpath, newpath string) error
-	compressFn func(stagingPath, gzTmpPath string) (int64, error)
+	compressFn atomic.Pointer[func(string, string) (int64, error)]
 }
 
 // NewEventLogger opens path with O_CREATE|O_WRONLY|O_APPEND (never truncating history or rotating).
@@ -158,6 +175,10 @@ func NewEventLogger(path string) (*EventLogger, error) {
 
 // NewEventLoggerWithArchive opens path with O_CREATE|O_WRONLY|O_APPEND and optional bounded rotation/archival.
 func NewEventLoggerWithArchive(path string, cfg LogArchiveConfig) (*EventLogger, error) {
+	return newEventLogger(path, cfg, "", false, nil)
+}
+
+func newEventLogger(path string, cfg LogArchiveConfig, session string, metricStream bool, open func(string) (telemetryFile, error)) (*EventLogger, error) {
 	cleanPath := filepath.Clean(path)
 	cfg.ArchiveDir = strings.TrimSpace(cfg.ArchiveDir)
 	if cfg.ArchiveDir != "" {
@@ -173,7 +194,12 @@ func NewEventLoggerWithArchive(path string, cfg LogArchiveConfig) (*EventLogger,
 		}
 	}
 
-	f, err := os.OpenFile(cleanPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if open == nil {
+		open = func(name string) (telemetryFile, error) {
+			return os.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		}
+	}
+	f, err := open(cleanPath)
 	if err != nil {
 		return nil, fmt.Errorf("open append-only log %q: %w", cleanPath, err)
 	}
@@ -184,19 +210,18 @@ func NewEventLoggerWithArchive(path string, cfg LogArchiveConfig) (*EventLogger,
 	}
 
 	l := &EventLogger{
-		sessionID:   fmt.Sprintf("pid%d-%d", os.Getpid(), time.Now().UTC().UnixNano()),
-		logPath:     cleanPath,
-		archive:     cfg,
-		file:        f,
-		activeBytes: initialBytes,
-		ch:          make(chan LogRecord, loggerChannelCap),
-		flushCh:     make(chan flushReq),
-		rotateCh:    make(chan rotateReq),
-		quitCh:      make(chan struct{}),
-		done:        make(chan struct{}),
-		openFileFn:  os.OpenFile,
-		renameFn:    os.Rename,
-		compressFn:  compressStagingFile,
+		sessionID:    telemetryPrivacy.alias(session),
+		metricStream: metricStream,
+		logPath:      cleanPath,
+		archive:      cfg,
+		file:         f,
+		activeBytes:  initialBytes,
+		ch:           make(chan LogRecord, loggerChannelCap),
+		flushCh:      make(chan flushReq),
+		rotateCh:     make(chan rotateReq),
+		quitCh:       make(chan struct{}),
+		done:         make(chan struct{}),
+		renameFn:     os.Rename,
 	}
 	if cfg.ArchiveDir != "" {
 		l.archiveCh = make(chan archiveJob, loggerArchiveCap)
@@ -258,15 +283,24 @@ func (l *EventLogger) Log(event string, fields map[string]any) {
 }
 
 func (l *EventLogger) enqueueRecord(rec LogRecord) {
-	select {
-	case <-l.quitCh:
+	rec.Fields, rec.RedactedCount = telemetryPrivacy.ScrubMap(rec.Fields)
+	if !safeEventName.MatchString(rec.Event) && !metricStreams[rec.Event] {
+		rec.Event = "UNCLASSIFIED_EVENT"
+		rec.RedactedCount++
+	} else if _, changes := telemetryPrivacy.ScrubString(rec.Event); changes != 0 {
+		rec.Event = "UNCLASSIFIED_EVENT"
+		rec.RedactedCount += changes
+	}
+	rec.PrivacyVersion = privacyVersion
+	rec.BuildVersion = BuildVersion
+	l.producerMu.RLock()
+	defer l.producerMu.RUnlock()
+	if l.closed.Load() {
 		return
-	default:
 	}
 	select {
 	case l.ch <- rec:
-	case <-l.quitCh:
-		return
+		l.accepted.Add(1)
 	default:
 		l.dropped.Add(1)
 	}
@@ -282,22 +316,24 @@ func (l *EventLogger) writerLoop() {
 	ticker := time.NewTicker(loggerFlushCadence)
 	defer ticker.Stop()
 
+	var pending uint64
 	flushAndSync := func() error {
-		l.archiveMu.Lock()
-		defer l.archiveMu.Unlock()
 		if l.file == nil {
 			return nil
 		}
-		if err := bw.Flush(); err != nil {
-			return err
+		err := bw.Flush()
+		if err == nil {
+			err = l.file.Sync()
 		}
-		return l.file.Sync()
+		if err != nil {
+			l.recordWriteError(err, pending)
+		} else {
+			l.persisted.Add(pending)
+		}
+		pending = 0
+		return err
 	}
 
-	openFile := l.openFileFn
-	if openFile == nil {
-		openFile = os.OpenFile
-	}
 	renameFile := l.renameFn
 	if renameFile == nil {
 		renameFile = os.Rename
@@ -307,9 +343,9 @@ func (l *EventLogger) writerLoop() {
 		if l.file != nil {
 			return nil
 		}
-		openFn := l.openFileFn
-		if openFn == nil {
-			openFn = openFile
+		openFn := os.OpenFile
+		if hook := l.openFileFn.Load(); hook != nil {
+			openFn = *hook
 		}
 		f, err := openFn(l.logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 		if err != nil {
@@ -347,16 +383,21 @@ func (l *EventLogger) writerLoop() {
 		gzTmpPath := gzPath + ".tmp"
 		rawBytes := l.activeBytes
 
-		l.archiveMu.Lock()
-		_ = bw.Flush()
-		_ = l.file.Sync()
-		_ = l.file.Close()
+		if err := flushAndSync(); err != nil {
+			return nil, err
+		}
+		if err := l.file.Close(); err != nil {
+			l.recordWriteError(err, 0)
+			l.file = nil
+			return nil, err
+		}
 		l.file = nil
 
+		l.archiveMu.Lock()
 		renameErr := renameFile(l.logPath, stagingPath)
-		openFn := l.openFileFn
-		if openFn == nil {
-			openFn = os.OpenFile
+		openFn := os.OpenFile
+		if hook := l.openFileFn.Load(); hook != nil {
+			openFn = *hook
 		}
 		f, openErr := openFn(l.logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 		if openErr == nil {
@@ -405,52 +446,63 @@ func (l *EventLogger) writerLoop() {
 	}
 
 	writeRecord := func(rec LogRecord, allowRotate bool) {
-		if rec.Fields != nil {
-			sanFields, _ := SanitizeRecordFields(rec.Fields)
-			rec.Fields = sanFields
+		var data []byte
+		var err error
+		if l.metricStream {
+			data, err = json.Marshal(MetricRecord{
+				Schema: metricsSchemaVersion, Timestamp: rec.Timestamp, SessionID: rec.SessionID,
+				Stream: rec.Event, Data: rec.Fields, PrivacyVersion: rec.PrivacyVersion,
+				BuildVersion: rec.BuildVersion, RedactedCount: rec.RedactedCount,
+			})
+		} else {
+			data, err = json.Marshal(rec)
+		}
+		if err != nil {
+			l.recordWriteError(err, 1)
+			return
 		}
 		if obs := l.observer.Load(); obs != nil && *obs != nil {
 			(*obs)(rec)
 		}
-		data, err := json.Marshal(rec)
-		if err != nil {
+		if openErr := ensureOpenActive(); openErr != nil {
+			l.recordWriteError(openErr, 1)
 			return
 		}
-		if l.file == nil {
-			if openErr := ensureOpenActive(); openErr != nil {
+		line := append(data, '\n')
+		bounded := l.archive.ArchiveDir != "" && l.archive.RotateBytes > 0
+		if bounded && l.activeBytes+int64(len(line)) > l.archive.RotateBytes && !isArchiveLifecycleEvent(rec.Event) {
+			if int64(len(line)) > l.archive.RotateBytes {
+				l.recordWriteError(errors.New("telemetry record exceeds segment capacity"), 1)
 				return
 			}
-		}
-		line := make([]byte, len(data)+1)
-		copy(line, data)
-		line[len(data)] = '\n'
-
-		var nWritten int
-		if len(line) > loggerBufSize {
-			l.archiveMu.Lock()
-			if l.file != nil {
-				_ = bw.Flush()
-				nWritten, _ = l.file.Write(line)
-			}
-			l.archiveMu.Unlock()
-		} else {
-			if bw.Available() < len(line) {
-				l.archiveMu.Lock()
-				if l.file != nil {
-					_ = bw.Flush()
+			if allowRotate && l.activeBytes > 0 {
+				if _, err := rotateActive(false); err != nil {
+					l.recordWriteError(err, 1)
+					return
 				}
-				l.archiveMu.Unlock()
-			}
-			if l.file != nil {
-				nWritten, _ = bw.Write(line)
 			}
 		}
-		l.activeBytes += int64(nWritten)
+		if bounded && l.activeBytes+int64(len(line)) > l.archive.RotateBytes {
+			if isArchiveLifecycleEvent(rec.Event) {
+				// The archive observer still receives this diagnostic.
+				l.failed.Add(1)
+			} else {
+				l.recordWriteError(errors.New("telemetry segment is full"), 1)
+			}
+			return
+		}
 
-		if allowRotate && l.archive.ArchiveDir != "" && l.archive.RotateBytes > 0 &&
-			!isArchiveLifecycleEvent(rec.Event) && l.activeBytes >= l.archive.RotateBytes {
-			_, _ = rotateActive(false)
+		n, err := bw.Write(line)
+		l.activeBytes += int64(n)
+		if n != len(line) && err == nil {
+			err = io.ErrShortWrite
 		}
+		if err != nil {
+			l.recordWriteError(err, pending+1)
+			pending = 0
+			return
+		}
+		pending++
 	}
 
 	drainBounded := func(limit int, allowRotate bool) {
@@ -482,11 +534,9 @@ func (l *EventLogger) writerLoop() {
 			doneCh, err := rotateActive(true)
 			req.resp <- rotateResp{done: doneCh, err: err}
 		case <-ticker.C:
-			l.archiveMu.Lock()
-			if l.file != nil {
-				_ = bw.Flush()
+			if pending > 0 {
+				_ = flushAndSync()
 			}
-			l.archiveMu.Unlock()
 		case <-l.quitCh:
 		drainBeforeArchive:
 			for {
@@ -511,14 +561,11 @@ func (l *EventLogger) writerLoop() {
 					break drainFinal
 				}
 			}
-			l.archiveMu.Lock()
 			if l.file != nil {
-				_ = bw.Flush()
-				_ = l.file.Sync()
-				_ = l.file.Close()
+				_ = flushAndSync()
+				l.recordWriteError(l.file.Close(), 0)
 				l.file = nil
 			}
-			l.archiveMu.Unlock()
 			if l.archiveCh != nil {
 				close(l.archiveCh)
 				<-l.archiveDone
@@ -537,6 +584,7 @@ func (l *EventLogger) archiveLoop() {
 			continue
 		}
 		err := l.processArchiveJob(job)
+		l.recordWriteError(err, 0)
 		if job.done != nil {
 			job.done <- err
 		}
@@ -572,9 +620,9 @@ func (l *EventLogger) recoverOrphanStagingFiles() {
 }
 
 func (l *EventLogger) processArchiveJob(job archiveJob) error {
-	comp := l.compressFn
-	if comp == nil {
-		comp = compressStagingFile
+	comp := compressStagingFile
+	if hook := l.compressFn.Load(); hook != nil {
+		comp = *hook
 	}
 	gzBytes, err := comp(job.stagingPath, job.gzTmpPath)
 	if err != nil {
@@ -599,6 +647,9 @@ func (l *EventLogger) processArchiveJob(job archiveJob) error {
 	}
 	pruned, segCount, totalBytes := pruneArchiveDirLocked(l.archive.ArchiveDir, l.archive.MaxArchiveBytes)
 	l.archiveMu.Unlock()
+	if l.metricStream {
+		return nil
+	}
 
 	l.enqueueRecord(LogRecord{
 		Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
@@ -648,9 +699,18 @@ func compressStagingFile(stagingPath, gzTmpPath string) (int64, error) {
 	}()
 
 	gzw := gzip.NewWriter(dst)
-	if _, err := io.Copy(gzw, src); err != nil {
+	scanner := bufio.NewScanner(src)
+	scanner.Buffer(make([]byte, 64<<10), int(DefaultLogRotateBytes))
+	for scanner.Scan() {
+		line := sanitizeArchiveLine(scanner.Text())
+		if _, err := io.WriteString(gzw, line+"\n"); err != nil {
+			_ = gzw.Close()
+			return 0, fmt.Errorf("gzip staging %q: %w", stagingPath, err)
+		}
+	}
+	if err := scanner.Err(); err != nil {
 		_ = gzw.Close()
-		return 0, fmt.Errorf("gzip staging %q: %w", stagingPath, err)
+		return 0, fmt.Errorf("read staging %q: %w", stagingPath, err)
 	}
 	if err := gzw.Close(); err != nil {
 		return 0, fmt.Errorf("finalize gzip %q: %w", gzTmpPath, err)
@@ -668,6 +728,37 @@ func compressStagingFile(stagingPath, gzTmpPath string) (int64, error) {
 		return 0, nil
 	}
 	return info.Size(), nil
+}
+
+func sanitizeArchiveLine(line string) string {
+	var metric MetricRecord
+	decoder := json.NewDecoder(strings.NewReader(line))
+	decoder.UseNumber()
+	if decoder.Decode(&metric) == nil && metricStreams[metric.Stream] {
+		metric.Schema = metricsSchemaVersion
+		metric.Timestamp = safeTelemetryTimestamp(metric.Timestamp)
+		if !opaqueAlias.MatchString(metric.SessionID) {
+			metric.SessionID = telemetryPrivacy.alias(metric.SessionID)
+			metric.RedactedCount++
+		}
+		fields, changes := telemetryPrivacy.ScrubMap(metric.Data)
+		metric.Data = fields
+		metric.RedactedCount += changes
+		metric.PrivacyVersion = privacyVersion
+		metric.BuildVersion = BuildVersion
+		if raw, err := json.Marshal(metric); err == nil {
+			return string(raw)
+		}
+	}
+	safe, _ := sanitizeExportLine(line)
+	return safe
+}
+
+func safeTelemetryTimestamp(value string) string {
+	if t, err := time.Parse(time.RFC3339Nano, value); err == nil {
+		return t.Format(time.RFC3339Nano)
+	}
+	return ""
 }
 
 var reArchiveSegName = regexp.MustCompile(`^netshaper_(\d{8}_\d{6})_(\d+)\.jsonl\.gz$`)
@@ -841,11 +932,39 @@ func (l *EventLogger) Close() error {
 		return nil
 	}
 	l.closeOnce.Do(func() {
+		l.producerMu.Lock()
 		l.closed.Store(true)
 		close(l.quitCh)
+		l.producerMu.Unlock()
 		<-l.done
 	})
+	if err := l.firstWriteErr.Load(); err != nil {
+		return *err
+	}
 	return nil
+}
+
+func (l *EventLogger) recordWriteError(err error, failed uint64) {
+	if err == nil {
+		return
+	}
+	l.firstWriteErr.CompareAndSwap(nil, &err)
+	l.writeErrors.Add(1)
+	l.failed.Add(failed)
+}
+
+type TelemetryStats struct {
+	Accepted, Persisted, Failed, Dropped, WriteErrors uint64
+}
+
+func (l *EventLogger) WriteStats() TelemetryStats {
+	if l == nil {
+		return TelemetryStats{}
+	}
+	return TelemetryStats{
+		Accepted: l.accepted.Load(), Persisted: l.persisted.Load(), Failed: l.failed.Load(),
+		Dropped: l.dropped.Load(), WriteErrors: l.writeErrors.Load(),
+	}
 }
 
 // -----------------------------------------------------------------------------
@@ -1023,26 +1142,32 @@ func sanitizeExportLine(rawLine string) (string, int) {
 		if dec.Decode(&extra) == io.EOF {
 			redactions := 0
 			if rec.Fields != nil {
-				sanFields, n := SanitizeRecordFields(rec.Fields)
+				sanFields, n := telemetryPrivacy.ScrubMap(rec.Fields)
 				rec.Fields = sanFields
 				redactions += n
 			}
-			sanEvent, nEv := SanitizeLogSecrets(rec.Event)
-			rec.Event = sanEvent
-			redactions += nEv
-			sanSess, nSess := SanitizeLogSecrets(rec.SessionID)
-			rec.SessionID = sanSess
-			redactions += nSess
-			if redactions == 0 {
-				return line, 0
+			sanEvent, nEv := telemetryPrivacy.ScrubString(rec.Event)
+			if !safeEventName.MatchString(sanEvent) {
+				sanEvent = "UNCLASSIFIED_EVENT"
+				nEv++
 			}
+			rec.Event = sanEvent
+			rec.Timestamp = safeTelemetryTimestamp(rec.Timestamp)
+			redactions += nEv
+			if rec.SessionID != "" && !opaqueAlias.MatchString(rec.SessionID) {
+				rec.SessionID = telemetryPrivacy.alias(rec.SessionID)
+				redactions++
+			}
+			rec.PrivacyVersion = privacyVersion
+			rec.BuildVersion = BuildVersion
+			rec.RedactedCount += redactions
 			marshaled, mErr := json.Marshal(rec)
 			if mErr == nil {
 				return string(marshaled), redactions
 			}
 		}
 	}
-	return SanitizeLogSecrets(line)
+	return telemetryPrivacy.ScrubString(line)
 }
 
 // -----------------------------------------------------------------------------

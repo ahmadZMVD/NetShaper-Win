@@ -363,16 +363,8 @@ func TestStage2_W0B_ActivePortsAndShutdownSweepIncludesShadowPort(t *testing.T) 
 
 	sup.executeOrderedShutdown()
 
-	termed := inspector.TerminatedCopy()
-	foundTermed := false
-	for _, pid := range termed {
-		if pid == 88123 {
-			foundTermed = true
-			break
-		}
-	}
-	if !foundTermed {
-		t.Fatalf("W0-B expected executeOrderedShutdown CleanTargetPorts to sweep shadowPort=%d (pid 88123), terminated=%v", shadowPortU16, termed)
+	if killed := inspector.TerminatedCopy(); len(killed) != 0 {
+		t.Fatalf("W0-B: foreign PIDs terminated: %v", killed)
 	}
 	assertStage1NoGoroutineLeak(t, baseG)
 }

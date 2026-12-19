@@ -49,6 +49,8 @@ export function createAccountTab(container) {
         <button id="btn-switch-account" class="btn acct-switch-btn" type="button">Switch Account</button>
       </div>
 
+      <div id="acct-device" role="status" aria-live="polite" hidden></div>
+      <div id="acct-path" hidden></div>
       <div class="acct-cs-block">
         <div class="acct-cs-label-row">
           <label class="acct-field-label" for="acct-cs-input">Codespace</label>
@@ -113,6 +115,60 @@ export function createAccountTab(container) {
       <button id="btn-stop-server" class="btn btn-danger acct-stop-btn" type="button">Stop Server</button>
     </section>
 
+    <details class="glass-card acct-card transport-card" id="card-transport-settings">
+      <summary class="transport-summary">
+        <span>Transport &amp; Cellular Survival <small>v7.2</small></span>
+        <span id="transport-summary-pill" class="transport-pill">Default</span>
+      </summary>
+      <div class="transport-preset-bar">
+        <button type="button" id="btn-preset-cellular" class="btn acct-btn-primary">Iran Cellular Preset</button>
+        <button type="button" id="btn-reset-transport" class="btn acct-btn-ghost">Reset Defaults</button>
+      </div>
+      <div id="transport-restart-banner" class="transport-badge-restart" role="status" hidden>Changes apply on next connect</div>
+      <h3 class="acct-eyebrow">Core survival</h3>
+      <p>Enable Managed Transport for the full cellular profile, including TLS framing, DNS, flow control and region scoring.</p>
+      <div class="transport-row">
+        <div>Managed Transport<p id="hint-managedTransport">Route GitHub API and relay connections through the local bridge.</p></div>
+        <button type="button" class="transport-switch" role="switch" aria-checked="false" data-transport-key="managedTransport" aria-label="Managed Transport" aria-describedby="hint-managedTransport"><span class="transport-switch-thumb" aria-hidden="true"></span></button>
+      </div>
+      <div class="transport-row">
+        <div>Compat TLS Framing<p id="hint-compatTls">Split the first TLS handshake record on restrictive mobile networks.</p></div>
+        <button type="button" class="transport-switch" role="switch" aria-checked="false" data-transport-key="compatTls" aria-label="Compat TLS Framing" aria-describedby="hint-compatTls"><span class="transport-switch-thumb" aria-hidden="true"></span></button>
+      </div>
+      <div class="transport-row">
+        <div>DoH Resolver Pool<p id="hint-resolverPool">Use several direct-IP DNS-over-HTTPS providers for failover.</p></div>
+        <button type="button" class="transport-switch" role="switch" aria-checked="false" data-transport-key="resolverPool" aria-label="DoH Resolver Pool" aria-describedby="hint-resolverPool"><span class="transport-switch-thumb" aria-hidden="true"></span></button>
+      </div>
+      <div class="transport-row">
+        <div>Adaptive Flow Budget<p id="hint-flowAdapt">Limit control traffic during congestion while protecting data workers.</p></div>
+        <button type="button" class="transport-switch" role="switch" aria-checked="false" data-transport-key="flowAdapt" aria-label="Adaptive Flow Budget" aria-describedby="hint-flowAdapt"><span class="transport-switch-thumb" aria-hidden="true"></span></button>
+      </div>
+      <div class="transport-row">
+        <div>Health Confirmation<p id="hint-healthConfirm">Require a second signal before replacing a slow worker.</p></div>
+        <button type="button" class="transport-switch" role="switch" aria-checked="false" data-transport-key="healthConfirm" aria-label="Health Confirmation" aria-describedby="hint-healthConfirm"><span class="transport-switch-thumb" aria-hidden="true"></span></button>
+      </div>
+      <h3 class="acct-eyebrow">Advanced options</h3>
+      <div class="transport-row">
+        <div>Region Scoring<p id="hint-regionScore">Rank equivalent endpoints for new connections.</p></div>
+        <button type="button" class="transport-switch" role="switch" aria-checked="false" data-transport-key="regionScore" aria-label="Region Scoring" aria-describedby="hint-regionScore"><span class="transport-switch-thumb" aria-hidden="true"></span></button>
+      </div>
+      <div class="transport-row">
+        <div>Adaptive Upload Pacing<p id="hint-paceUpload">Pace congested uploads using a moving estimate of uplink speed.</p></div>
+        <button type="button" class="transport-switch" role="switch" aria-checked="false" data-transport-key="paceUpload" aria-label="Adaptive Upload Pacing" aria-describedby="hint-paceUpload"><span class="transport-switch-thumb" aria-hidden="true"></span></button>
+      </div>
+      <div class="transport-row">
+        <div>Diagnostic Telemetry<p id="hint-diagnosticDetail">Include approved transport counters in periodic telemetry.</p></div>
+        <button type="button" class="transport-switch" role="switch" aria-checked="false" data-transport-key="diagnosticDetail" aria-label="Diagnostic Telemetry" aria-describedby="hint-diagnosticDetail"><span class="transport-switch-thumb" aria-hidden="true"></span></button>
+      </div>
+      <label for="input-doh-endpoints">Custom DoH Endpoints</label>
+      <div class="transport-editor">
+        <input id="input-doh-endpoints" class="text-input mono transport-input" type="text" autocomplete="off" spellcheck="false" placeholder="1.1.1.1=cloudflare-dns.com, 9.9.9.9=dns.quad9.net" aria-describedby="transport-doh-hint transport-error">
+        <button type="button" id="btn-save-doh" class="btn acct-btn-secondary">Save</button>
+      </div>
+      <p id="transport-doh-hint">Enter up to eight public IP or IP=hostname entries separated by commas. Leave blank for built-in providers. If encrypted DNS fails, direct and system DNS can expose queried names.</p>
+      <div id="transport-error" class="transport-error" role="alert" hidden></div>
+    </details>
+
     <section class="glass-card acct-card-quota" aria-label="Codespace Quota">
       <div class="acct-quota-row">
         <div class="acct-quota-left">
@@ -143,6 +199,86 @@ export function createAccountTab(container) {
   const quotaMachineEl = container.querySelector('#quota-machine');
   const quotaDetailEl = container.querySelector('#acct-quota-detail');
 
+  const card = container.querySelector('#card-transport-settings');
+  const switches = [...card.querySelectorAll('[data-transport-key]')];
+  const dohInput = card.querySelector('#input-doh-endpoints');
+  const error = card.querySelector('#transport-error');
+  const pill = card.querySelector('#transport-summary-pill');
+  const restart = card.querySelector('#transport-restart-banner');
+  let settings = null;
+  let draft = false;
+  let pending = '';
+  let submitted = '';
+
+  function renderTransport(snap) {
+    const ts = snap.transportSettings;
+    if (!ts) return;
+    settings = ts;
+    const enabled = switches.filter(btn => ts[btn.dataset.transportKey]);
+    const active = enabled.length + Number(Boolean(ts.dohEndpoints));
+    const preset = enabled.length === 5 && switches.slice(0, 5).every(btn => ts[btn.dataset.transportKey]);
+    pill.textContent = !active ? 'Default' : preset ? 'Cellular Preset' : `Custom (${active} active)`;
+    restart.hidden = !snap.transportRestartRequired;
+    for (const btn of switches) {
+      btn.setAttribute('aria-checked', String(Boolean(ts[btn.dataset.transportKey])));
+    }
+    if (!draft && document.activeElement !== dohInput) dohInput.value = ts.dohEndpoints || '';
+  }
+
+  function submitTransport(action, payload, kind) {
+    if (!settings || pending) return;
+    pending = kind;
+    submitted = dohInput.value;
+    card.setAttribute('aria-busy', 'true');
+    bridge.post(action, payload);
+  }
+
+  bridge.on('transport_settings_result', msg => {
+    error.textContent = msg.error || '';
+    error.hidden = !msg.error;
+    dohInput.setAttribute('aria-invalid', String(Boolean(msg.error && pending === 'save')));
+    if (!msg.error && (pending === 'save' || pending === 'reset') && submitted === dohInput.value) {
+      draft = false;
+      if (document.activeElement !== dohInput) dohInput.value = settings.dohEndpoints || '';
+    }
+    pending = '';
+    card.removeAttribute('aria-busy');
+    if (msg.error) error.scrollIntoView({ block: 'nearest' });
+  });
+
+  // A hidden WebView may suspend before it receives the acknowledgement.
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) {
+      pending = '';
+      card.removeAttribute('aria-busy');
+    }
+  });
+  for (const btn of switches) {
+    btn.addEventListener('click', () => {
+      if (!settings) return;
+      const key = btn.dataset.transportKey;
+      submitTransport('set_transport_settings', { ...settings, [key]: !settings[key] }, 'toggle');
+    });
+  }
+  card.querySelector('#btn-preset-cellular').addEventListener('click', () => {
+    submitTransport('apply_cellular_preset', {}, 'preset');
+  });
+  card.querySelector('#btn-reset-transport').addEventListener('click', () => {
+    submitTransport('reset_transport_settings', {}, 'reset');
+  });
+  function saveDoH() {
+    // Validate the original byte length and control characters before trimming in Go.
+    submitTransport('set_transport_settings', { ...settings, dohEndpoints: dohInput.value }, 'save');
+  }
+  dohInput.addEventListener('input', () => { draft = true; });
+  dohInput.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.isComposing) {
+      e.preventDefault();
+      saveDoH();
+    }
+  });
+  card.querySelector('#btn-save-doh').addEventListener('click', saveDoH);
+
   let lastServerCodespace = '';
   let inputDirty = false;
 
@@ -171,7 +307,7 @@ export function createAccountTab(container) {
   function submitCodespace() {
     if (csInput.disabled) return;
     const nextName = csInput.value.trim();
-    inputDirty = false;
+    inputDirty = true;
     bridge.post('set_codespace', { name: nextName });
   }
 
@@ -221,6 +357,8 @@ export function createAccountTab(container) {
   return {
     update(snap) {
       if (!snap) return;
+      renderTransport(snap);
+      csInput.placeholder = snap.hasCodespace ? 'Saved Codespace (enter a new name to replace)' : 'Enter a Codespace name';
 
       const stateUpper = String(snap.state || 'STOPPED').toUpperCase();
       const isReauthing = stateUpper === 'REAUTHING' || Boolean(snap.reauthing);
@@ -243,19 +381,18 @@ export function createAccountTab(container) {
       csLock.classList.toggle('is-visible', !canEdit);
 
       const incomingCs = snap.codespaceName != null ? String(snap.codespaceName) : '';
-      const serverChanged = incomingCs !== lastServerCodespace;
-      if (serverChanged) {
-        lastServerCodespace = incomingCs;
-        if (document.activeElement !== csInput) {
-          csInput.value = incomingCs;
-          inputDirty = false;
-        }
-      } else if (document.activeElement !== csInput && (!inputDirty || !canEdit)) {
-        if (csInput.value !== incomingCs) {
-          csInput.value = incomingCs;
-        }
-        if (!canEdit) inputDirty = false;
+      lastServerCodespace = incomingCs;
+      if (csInput.value.trim() === incomingCs) inputDirty = false;
+      if (!inputDirty && document.activeElement !== csInput && csInput.value !== incomingCs) {
+        csInput.value = incomingCs;
       }
+      const prompt = container.querySelector('#acct-device');
+      prompt.hidden = !snap.deviceCode;
+      prompt.textContent = snap.deviceCode
+        ? 'Enter ' + snap.deviceCode + ' at github.com/login/device in your browser.' : '';
+      const path = container.querySelector('#acct-path');
+      path.hidden = !snap.transportStatus;
+      path.textContent = snap.transportStatus || '';
 
       applyTrafficMode(snap.routingProfile || 'balanced');
       setActiveSegment(stopPolicyGroup, 'data-policy', snap.stopPolicy || 'ask');
@@ -265,7 +402,7 @@ export function createAccountTab(container) {
         (quotaStateLower === 'shutdown' || quotaStateLower === 'stopped') &&
         stateUpper === 'STOPPED';
       const isStoppingServer = stateUpper === 'STOPPING' || Boolean(snap.stoppingCodespace);
-      const hasCs = incomingCs.trim().length > 0;
+      const hasCs = snap.hasCodespace || incomingCs.trim().length > 0;
       const canStopRemote =
         !isStoppingServer &&
         !isReauthing &&

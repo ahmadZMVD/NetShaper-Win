@@ -226,6 +226,7 @@ type codespaceStateCacheEntry struct {
 // across NetShaper restarts using atomic temp+rename writes (0o700 dir / 0o600 file).
 type CodespaceStateCache struct {
 	mu        sync.Mutex
+	persist   chan struct{}
 	path      string
 	codespace string
 	state     string
@@ -249,6 +250,7 @@ func NewCodespaceStateCache(codespaceName, path string) *CodespaceStateCache {
 		path:      strings.TrimSpace(path),
 		codespace: strings.TrimSpace(codespaceName),
 		nowFn:     time.Now,
+		persist:   make(chan struct{}, 1),
 	}
 	_ = c.Load()
 	return c
@@ -258,6 +260,10 @@ func NewCodespaceStateCache(codespaceName, path string) *CodespaceStateCache {
 func (c *CodespaceStateCache) Load() error {
 	if c == nil || c.path == "" {
 		return nil
+	}
+	if c.persist != nil {
+		c.persist <- struct{}{}
+		defer func() { <-c.persist }()
 	}
 	data, err := os.ReadFile(c.path)
 	if err != nil {
@@ -305,15 +311,17 @@ func (c *CodespaceStateCache) IsStopped(maxAge time.Duration) bool {
 }
 
 // Set updates the cached Codespace state and atomically persists it to disk when path is configured.
-// Serializes temp-file creation, sync, and atomic rename under c.mu to prevent .tmp filename collisions.
+// Disk writers are serialized separately so reads never wait for persistence.
 func (c *CodespaceStateCache) Set(state string) error {
 	if c == nil {
 		return nil
 	}
+	if c.persist != nil {
+		c.persist <- struct{}{}
+		defer func() { <-c.persist }()
+	}
 	now := c.nowFn().UTC()
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
 	c.state = strings.TrimSpace(state)
 	c.updatedAt = now
 	entry := codespaceStateCacheEntry{
@@ -322,6 +330,7 @@ func (c *CodespaceStateCache) Set(state string) error {
 		UpdatedAt: now,
 	}
 	path := c.path
+	c.mu.Unlock()
 	if path == "" {
 		return nil
 	}
@@ -1201,6 +1210,30 @@ func (g *GitHubGuard) CanAllowNonConsuming() (allowed bool, blockReason string) 
 	return true, ""
 }
 
+func (g *GitHubGuard) logThrottle(reason string, class GuardClass, blockReason string, wait time.Duration, snap GitHubGuardSnapshot) {
+	if l := g.loggerPtr.Load(); l != nil {
+		l.Log("GITHUB_API_THROTTLED", map[string]any{
+			"reason":          reason,
+			"class":           string(class),
+			"block_reason":    blockReason,
+			"wait_ms":         wait.Milliseconds(),
+			"calls_last_5m":   snap.CallsLast5Min,
+			"calls_last_hour": snap.CallsLastHour,
+			"rate_limit_hits": snap.RateLimitHits,
+		})
+	}
+	if m := g.metricsPtr.Load(); m != nil {
+		m.Emit("api_guard", map[string]any{
+			"action":       "throttled",
+			"class":        string(class),
+			"reason":       reason,
+			"block_reason": blockReason,
+			"wait_ms":      wait.Milliseconds(),
+		})
+	}
+
+}
+
 // ReserveBlocking blocks until a class-aware GitHub API budget slot is reserved or ctx cancels.
 func (g *GitHubGuard) ReserveBlocking(ctx context.Context, reason string, class GuardClass) (*GuardReservation, error) {
 	if class == "" {
@@ -1221,27 +1254,7 @@ func (g *GitHubGuard) ReserveBlocking(ctx context.Context, reason string, class 
 		if res != nil {
 			return res, nil
 		}
-		if l := g.loggerPtr.Load(); l != nil {
-			snap := g.Snapshot()
-			l.Log("GITHUB_API_THROTTLED", map[string]any{
-				"reason":          reason,
-				"class":           string(class),
-				"block_reason":    blockReason,
-				"wait_ms":         wait.Milliseconds(),
-				"calls_last_5m":   snap.CallsLast5Min,
-				"calls_last_hour": snap.CallsLastHour,
-				"rate_limit_hits": snap.RateLimitHits,
-			})
-		}
-		if m := g.metricsPtr.Load(); m != nil {
-			m.Emit("api_guard", map[string]any{
-				"action":       "throttled",
-				"class":        string(class),
-				"reason":       reason,
-				"block_reason": blockReason,
-				"wait_ms":      wait.Milliseconds(),
-			})
-		}
+		g.logThrottle(reason, class, blockReason, wait, g.Snapshot())
 
 		timer := time.NewTimer(wait)
 		select {

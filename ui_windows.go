@@ -7,11 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"os/exec"
+
 	"runtime"
 	"strings"
 	"sync/atomic"
-	"syscall"
+
 	"time"
 	"unicode/utf16"
 	"unsafe"
@@ -20,8 +20,6 @@ import (
 )
 
 const (
-	CREATE_NEW_CONSOLE = 0x00000010
-
 	uiBaseWidth  = 416
 	uiBaseHeight = 616
 
@@ -78,9 +76,9 @@ const (
 	pbtApmResumeSuspend   = 0x0007
 	pbtApmResumeAutomatic = 0x0012
 
-	wtsSessionLock          = 0x7
-	wtsSessionUnlock        = 0x8
-	notifyForThisSession    = 0
+	wtsSessionLock       = 0x7
+	wtsSessionUnlock     = 0x8
+	notifyForThisSession = 0
 
 	sizeMinimized = 1
 	scMinimize    = 0xF020
@@ -410,13 +408,13 @@ var (
 	procCreateBitmap     = modGdi32.NewProc("CreateBitmap")
 	procDeleteObject     = modGdi32.NewProc("DeleteObject")
 
-	procShellNotifyIconW                         = modShell32.NewProc("Shell_NotifyIconW")
-	procSetCurrentProcessExplicitAppUserModelID  = modShell32.NewProc("SetCurrentProcessExplicitAppUserModelID")
-	procDwmSetWindowAttribute                    = modDwmAPI.NewProc("DwmSetWindowAttribute")
-	procDwmExtendFrameIntoClientArea             = modDwmAPI.NewProc("DwmExtendFrameIntoClientArea")
-	procGetSaveFileNameW                         = modComdlg32.NewProc("GetSaveFileNameW")
-	procWTSRegisterSessionNotification           = modWtsapi32.NewProc("WTSRegisterSessionNotification")
-	procWTSUnRegisterSessionNotification         = modWtsapi32.NewProc("WTSUnRegisterSessionNotification")
+	procShellNotifyIconW                        = modShell32.NewProc("Shell_NotifyIconW")
+	procSetCurrentProcessExplicitAppUserModelID = modShell32.NewProc("SetCurrentProcessExplicitAppUserModelID")
+	procDwmSetWindowAttribute                   = modDwmAPI.NewProc("DwmSetWindowAttribute")
+	procDwmExtendFrameIntoClientArea            = modDwmAPI.NewProc("DwmExtendFrameIntoClientArea")
+	procGetSaveFileNameW                        = modComdlg32.NewProc("GetSaveFileNameW")
+	procWTSRegisterSessionNotification          = modWtsapi32.NewProc("WTSRegisterSessionNotification")
+	procWTSUnRegisterSessionNotification        = modWtsapi32.NewProc("WTSUnRegisterSessionNotification")
 
 	procGetModuleHandleW = modKernelUI.NewProc("GetModuleHandleW")
 	procMulDiv           = modKernelUI.NewProc("MulDiv")
@@ -465,32 +463,6 @@ func verifyWin32ABISizes() error {
 	return nil
 }
 
-// configureHiddenCmd enforces CREATE_NO_WINDOW + HideWindow on background gh/netsh spawns under -H=windowsgui.
-func configureHiddenCmd(cmd *exec.Cmd) {
-	if cmd == nil {
-		return
-	}
-	if cmd.SysProcAttr == nil {
-		cmd.SysProcAttr = &syscall.SysProcAttr{}
-	}
-	cmd.SysProcAttr.CreationFlags |= CREATE_NO_WINDOW
-	cmd.SysProcAttr.HideWindow = true
-}
-
-// configureInteractiveConsoleCmd spawns gh.exe with its own dedicated interactive console window
-// (CREATE_NEW_CONSOLE, never AllocConsole inside NetShaper.exe) so browser OAuth / stdin works cleanly.
-func configureInteractiveConsoleCmd(cmd *exec.Cmd) {
-	if cmd == nil {
-		return
-	}
-	if cmd.SysProcAttr == nil {
-		cmd.SysProcAttr = &syscall.SysProcAttr{}
-	}
-	cmd.SysProcAttr.CreationFlags &^= CREATE_NO_WINDOW
-	cmd.SysProcAttr.CreationFlags |= CREATE_NEW_CONSOLE | windows.CREATE_NEW_PROCESS_GROUP
-	cmd.SysProcAttr.HideWindow = false
-}
-
 type clipboardOps struct {
 	open   func(hwnd uintptr) (uintptr, error)
 	empty  func() (uintptr, error)
@@ -505,15 +477,23 @@ type clipboardOps struct {
 
 func win32ClipboardOps() clipboardOps {
 	return clipboardOps{
-		open:   func(hwnd uintptr) (uintptr, error) { r, _, e := procOpenClipboard.Call(hwnd); return r, e },
-		empty:  func() (uintptr, error) { r, _, e := procEmptyClipboard.Call(); return r, e },
-		alloc:  func(flags, bytes uintptr) (uintptr, error) { r, _, e := procGlobalAlloc.Call(flags, bytes); return r, e },
-		lock:   func(hMem uintptr) (uintptr, error) { r, _, e := procGlobalLock.Call(hMem); return r, e },
-		copy:   func(dst uintptr, src *uint16, bytes uintptr) { _, _, _ = procRtlMoveMemory.Call(dst, uintptr(unsafe.Pointer(src)), bytes) },
+		open:  func(hwnd uintptr) (uintptr, error) { r, _, e := procOpenClipboard.Call(hwnd); return r, e },
+		empty: func() (uintptr, error) { r, _, e := procEmptyClipboard.Call(); return r, e },
+		alloc: func(flags, bytes uintptr) (uintptr, error) {
+			r, _, e := procGlobalAlloc.Call(flags, bytes)
+			return r, e
+		},
+		lock: func(hMem uintptr) (uintptr, error) { r, _, e := procGlobalLock.Call(hMem); return r, e },
+		copy: func(dst uintptr, src *uint16, bytes uintptr) {
+			_, _, _ = procRtlMoveMemory.Call(dst, uintptr(unsafe.Pointer(src)), bytes)
+		},
 		unlock: func(hMem uintptr) { _, _, _ = procGlobalUnlock.Call(hMem) },
-		set:    func(format, hMem uintptr) (uintptr, error) { r, _, e := procSetClipboardData.Call(format, hMem); return r, e },
-		free:   func(hMem uintptr) { _, _, _ = procGlobalFree.Call(hMem) },
-		close:  func() { _, _, _ = procCloseClipboard.Call() },
+		set: func(format, hMem uintptr) (uintptr, error) {
+			r, _, e := procSetClipboardData.Call(format, hMem)
+			return r, e
+		},
+		free:  func(hMem uintptr) { _, _, _ = procGlobalFree.Call(hMem) },
+		close: func() { _, _, _ = procCloseClipboard.Call() },
 	}
 }
 
@@ -1690,7 +1670,7 @@ func (u *winUI) pushSnapshot(force bool) {
 		return
 	}
 	snap := u.ctrl.Snapshot()
-	raw, err := MarshalSnapshotIPC(snap)
+	raw, err := MarshalTrustedSnapshot(snap, u.ctrl.authCode.Load())
 	if err != nil {
 		return
 	}
@@ -1749,6 +1729,73 @@ func (u *winUI) onUITimerTick() {
 			u.pushLogDelta()
 		}
 	}
+}
+
+// Require one complete object. Missing or null settings must never reset other switches.
+func decodeTransportSettings(raw json.RawMessage) (UITransportSettings, error) {
+	var s UITransportSettings
+	invalid := errors.New("Invalid transport settings. Refresh the Account tab and try again.")
+	if len(raw) > 8192 || !json.Valid(raw) {
+		return s, invalid
+	}
+	d := json.NewDecoder(strings.NewReader(string(raw)))
+	if tok, err := d.Token(); err != nil || tok != json.Delim('{') {
+		return s, invalid
+	}
+	fields := map[string]any{
+		"managedTransport": &s.ManagedTransport,
+		"compatTls":        &s.CompatTLS,
+		"resolverPool":     &s.ResolverPool,
+		"dohEndpoints":     &s.DoHEndpoints,
+		"flowAdapt":        &s.FlowAdapt,
+		"healthConfirm":    &s.HealthConfirm,
+		"regionScore":      &s.RegionScore,
+		"paceUpload":       &s.PaceUpload,
+		"diagnosticDetail": &s.DiagnosticDetail,
+	}
+	for d.More() {
+		key, err := d.Token()
+		name, ok := key.(string)
+		dst := fields[name]
+		if err != nil || !ok || dst == nil {
+			return s, invalid
+		}
+		value, err := d.Token()
+		if err != nil {
+			return s, invalid
+		}
+		switch ptr := dst.(type) {
+		case *string:
+			*ptr, ok = value.(string)
+		case *bool:
+			*ptr, ok = value.(bool)
+		}
+		if !ok {
+			return s, invalid
+		}
+		delete(fields, name)
+	}
+	if len(fields) != 0 {
+		return s, invalid
+	}
+	return s, nil
+}
+
+func (u *winUI) transportResult(err error) {
+	message := ""
+	if err != nil {
+		message = err.Error()
+		u.pushToast(message, "error")
+	} else {
+		u.pushSnapshot(true)
+	}
+	raw, _ := json.Marshal(map[string]string{"type": "transport_settings_result", "error": message})
+	u.postJSONToWebView(string(raw))
+}
+
+func emptyTransportPayload(raw json.RawMessage) bool {
+	var fields map[string]json.RawMessage
+	return json.Unmarshal(raw, &fields) == nil && fields != nil && len(fields) == 0
 }
 
 func (u *winUI) handleWebMessage(raw string) {
@@ -1973,6 +2020,36 @@ func (u *winUI) handleWebMessage(raw string) {
 			u.pushToast("Codespace saved", "success")
 			u.pushSnapshot(true)
 		}
+
+	case "set_transport_settings":
+		if u.ctrl == nil {
+			return
+		}
+		req, err := decodeTransportSettings(env.Payload)
+		if err == nil {
+			err = u.ctrl.SetTransportSettings(req)
+		}
+		u.transportResult(err)
+
+	case "apply_cellular_preset":
+		if u.ctrl == nil {
+			return
+		}
+		if !emptyTransportPayload(env.Payload) {
+			u.transportResult(errors.New("Invalid preset request."))
+			return
+		}
+		u.transportResult(u.ctrl.ApplyCellularPreset())
+
+	case "reset_transport_settings":
+		if u.ctrl == nil {
+			return
+		}
+		if !emptyTransportPayload(env.Payload) {
+			u.transportResult(errors.New("Invalid reset request."))
+			return
+		}
+		u.transportResult(u.ctrl.ResetTransportSettings())
 
 	case "set_stop_policy":
 		if u.ctrl == nil {

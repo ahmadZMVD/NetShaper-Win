@@ -22,7 +22,7 @@ import (
 	"time"
 )
 
-// UT-01: Exact-Port Cleanup — 100 iterations over listener matrix {1080, 10808, 10800, 21080, 10801}.
+// UT-01: Exact-Port Cleanup â€” 100 iterations over listener matrix {1080, 10808, 10800, 21080, 10801}.
 func TestUT01_ExactPortCleanup(t *testing.T) {
 	const selfPID uint32 = 4242
 
@@ -49,17 +49,15 @@ func TestUT01_ExactPortCleanup(t *testing.T) {
 		}
 
 		records, err := CleanTargetPorts(inspector, []uint16{1080}, selfPID, DefaultCleanupAllowedImages, nil)
-		if err != nil {
+		if !errors.Is(err, ErrPortConflictForeignOwner) {
 			t.Fatalf("iter %d: CleanTargetPorts error: %v", iter, err)
 		}
-
-		killed := inspector.TerminatedCopy()
-		if len(killed) != 1 || killed[0] != 1001 {
-			t.Fatalf("iter %d: expected ONLY PID 1001 terminated, got %v (records=%+v)", iter, killed, records)
+		if killed := inspector.TerminatedCopy(); len(killed) != 0 {
+			t.Fatalf("iter %d: foreign PIDs terminated: %v", iter, killed)
 		}
 
 		sawSelfSkip := false
-		sawWhitelistSkip := false
+		sawForeign := false
 		for _, rec := range records {
 			if rec.PID == 9716 || rec.PID == 1002 || rec.PID == 1003 || rec.PID == 1004 {
 				t.Fatalf("iter %d: non-target port PID %d (port %d) examined!", iter, rec.PID, rec.Port)
@@ -67,17 +65,17 @@ func TestUT01_ExactPortCleanup(t *testing.T) {
 			if rec.PID == selfPID && rec.Action == "SKIPPED_SELF" {
 				sawSelfSkip = true
 			}
-			if rec.PID == 9999 && rec.Action == "SKIPPED_WHITELIST" {
-				sawWhitelistSkip = true
+			if rec.PID == 9999 && rec.Action == "FOREIGN_OWNER" {
+				sawForeign = true
 			}
 		}
-		if !sawSelfSkip || !sawWhitelistSkip {
-			t.Fatalf("iter %d: missing audit skips (self=%v whitelist=%v)", iter, sawSelfSkip, sawWhitelistSkip)
+		if !sawSelfSkip || !sawForeign {
+			t.Fatalf("iter %d: missing audit decisions (self=%v foreign=%v)", iter, sawSelfSkip, sawForeign)
 		}
 	}
 }
 
-// UT-02: Job Object Tree Teardown — spawn parent->grandchild tree inside Job, close Job, assert 0 orphans across 20 runs.
+// UT-02: Job Object Tree Teardown â€” spawn parent->grandchild tree inside Job, close Job, assert 0 orphans across 20 runs.
 func TestUT02_JobObjectTreeTeardown(t *testing.T) {
 	for iter := 0; iter < 20; iter++ {
 		job, err := NewProcessJob()
@@ -353,7 +351,7 @@ func TestUT05_CmdWaitCrashDetectionAndBackoff(t *testing.T) {
 			t.Fatalf("forbidden flag %q present in gh args: %s", forbidden, joined)
 		}
 	}
-	required := "-- -D 127.0.0.1:1081 -N -o AddressFamily=inet -o Compression=no -o Ciphers=aes128-gcm@openssh.com,chacha20-poly1305@openssh.com,aes256-gcm@openssh.com -o ConnectTimeout=15 -o LogLevel=ERROR -o ServerAliveInterval=10 -o ServerAliveCountMax=3"
+	required := "-- -D 127.0.0.1:1081 -N -o AddressFamily=inet -o Compression=no -o Ciphers=aes128-gcm@openssh.com,chacha20-poly1305@openssh.com,aes256-gcm@openssh.com -o ConnectTimeout=15 -o LogLevel=ERROR -o ServerAliveInterval=14 -o ServerAliveCountMax=3"
 	if !strings.Contains(joined, required) {
 		t.Fatalf("missing required ordered args %q in: %s", required, joined)
 	}
@@ -396,7 +394,7 @@ func TestUT05_CmdWaitCrashDetectionAndBackoff(t *testing.T) {
 	supCfg.BootQualitySamples = 1
 	supCfg.GitHubMinCallSpacing = 0
 
-	var crashTime atomic.Int64
+	crashed := make(chan time.Time, 1)
 	reconnCh := make(chan time.Time, 4)
 
 	var spawns atomic.Int32
@@ -418,13 +416,12 @@ func TestUT05_CmdWaitCrashDetectionAndBackoff(t *testing.T) {
 			if n == 1 {
 				mode = "crash_stderr_255"
 				extra = append(extra, "HELPER_DELAY_MS=220")
-				go func() {
-					time.Sleep(220 * time.Millisecond)
-					crashTime.Store(time.Now().UnixNano())
-				}()
 			}
 			cmd := newHelperCmd(mode, extra...)
 			cmd.Stderr = stderr
+			if n == 1 {
+				cmd.Stderr = io.MultiWriter(stderr, &childCrashMarker{seen: crashed})
+			}
 			if err := cmd.Start(); err != nil {
 				return nil, err
 			}
@@ -435,19 +432,23 @@ func TestUT05_CmdWaitCrashDetectionAndBackoff(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- sup.Run(ctx) }()
+	defer func() {
+		cancel()
+		<-done
+		_ = logger.Close()
+	}()
 
 	select {
 	case ts := <-reconnCh:
-		ct := crashTime.Load()
-		if ct > 0 {
-			detectLag := ts.Sub(time.Unix(0, ct))
-			if detectLag > 200*time.Millisecond {
-				t.Fatalf("crash detection lag too high: %s", detectLag)
+		select {
+		case marked := <-crashed:
+			if detectLag := ts.Sub(marked); detectLag < 0 || detectLag > 200*time.Millisecond {
+				t.Fatalf("crash detection lag from child marker: %s", detectLag)
 			}
+		default:
+			t.Fatal("reconnect began before the child emitted its crash marker")
 		}
 	case <-time.After(3 * time.Second):
-		cancel()
-		<-done
 		t.Fatal("timed out waiting for transition to RECONNECTING after child exit 255")
 	}
 
@@ -456,11 +457,21 @@ func TestUT05_CmdWaitCrashDetectionAndBackoff(t *testing.T) {
 		t.Fatalf("expected stderr ring to capture OpenSSH timeout message, got %q", tail)
 	}
 
-	cancel()
-	<-done
 }
 
-// UT-06: Stdin io.EOF Guard — closed pipe MUST exit in <50ms with 0% CPU spin and 0 goroutine leaks.
+type childCrashMarker struct {
+	seen chan<- time.Time
+	once sync.Once
+}
+
+func (m *childCrashMarker) Write(p []byte) (int, error) {
+	if len(p) != 0 {
+		m.once.Do(func() { m.seen <- time.Now() })
+	}
+	return len(p), nil
+}
+
+// UT-06: Stdin io.EOF Guard â€” closed pipe MUST exit in <50ms with 0% CPU spin and 0 goroutine leaks.
 func TestUT06_StdinEOFGuard(t *testing.T) {
 	baseG := runtime.NumGoroutine()
 	pr, pw := io.Pipe()
@@ -489,7 +500,7 @@ func TestUT06_StdinEOFGuard(t *testing.T) {
 	assertNoGoroutineLeak(t, baseG, 2)
 }
 
-// UT-07: Zero-Delay Data Path & Buffer Fuzz — sizes {0, 1, 2048, 2049, 32768, 65536, 131072}, added p95 <= 1ms.
+// UT-07: Zero-Delay Data Path & Buffer Fuzz â€” sizes {0, 1, 2048, 2049, 32768, 65536, 131072}, added p95 <= 1ms.
 func TestUT07_ZeroDelayDataPathAndBufferFuzz(t *testing.T) {
 	echoAddr, _, _, stopEcho := startPlainTCPEchoServer(t, 0)
 	defer stopEcho()
@@ -569,7 +580,7 @@ func TestUT07_ZeroDelayDataPathAndBufferFuzz(t *testing.T) {
 	}
 }
 
-// UT-08: Bounded Deadlines & Slow-Loris Reaping — 50 stalled connections reaped at <=1.5s, 0 goroutine leak.
+// UT-08: Bounded Deadlines & Slow-Loris Reaping â€” 50 stalled connections reaped at <=1.5s, 0 goroutine leak.
 func TestUT08_BoundedDeadlinesSlowLorisReaping(t *testing.T) {
 	baseG := runtime.NumGoroutine()
 
@@ -621,7 +632,7 @@ func TestUT08_BoundedDeadlinesSlowLorisReaping(t *testing.T) {
 	assertNoGoroutineLeak(t, baseG, 2)
 }
 
-// UT-09: Bounded Shutdown Stop — hanging 60s 'gh codespace stop' aborted cleanly in <2.5s with 0 orphans.
+// UT-09: Bounded Shutdown Stop â€” hanging 60s 'gh codespace stop' aborted cleanly in <2.5s with 0 orphans.
 func TestUT09_BoundedShutdownStop(t *testing.T) {
 	socks := startMockSOCKS5Server(t, socksModeNormal)
 	defer socks.Close()
@@ -717,7 +728,7 @@ func TestUT09_BoundedShutdownStop(t *testing.T) {
 	}
 }
 
-// UT-10: Concurrency Semaphore / FD Guard — 200 simultaneous dials against cap=128 never exceed 128 upstream.
+// UT-10: Concurrency Semaphore / FD Guard â€” 200 simultaneous dials against cap=128 never exceed 128 upstream.
 func TestUT10_ConcurrencySemaphoreFDGuard(t *testing.T) {
 	echoAddr, _, peakUpstream, stopEcho := startPlainTCPEchoServer(t, 180*time.Millisecond)
 	defer stopEcho()
@@ -789,7 +800,7 @@ func TestUT10_ConcurrencySemaphoreFDGuard(t *testing.T) {
 	})
 }
 
-// UT-11: config.json Rule-Order Validator — accepts hardened config.json, rejects shadowed/leaky fixtures.
+// UT-11: config.json Rule-Order Validator â€” accepts hardened config.json, rejects shadowed/leaky fixtures.
 func TestUT11_ConfigJSONRuleOrderValidator(t *testing.T) {
 	raw, err := os.ReadFile("config.json")
 	if err != nil {
@@ -851,7 +862,7 @@ func TestUT11_ConfigJSONRuleOrderValidator(t *testing.T) {
 	}
 }
 
-// UT-12: config.json DNS Validator — accepts DoH 1.1.1.1 & 8.8.8.8 (& 9.9.9.9), rejects plaintext UDP:53 & DoT:853.
+// UT-12: config.json DNS Validator â€” accepts DoH 1.1.1.1 & 8.8.8.8 (& 9.9.9.9), rejects plaintext UDP:53 & DoT:853.
 func TestUT12_ConfigJSONDNSValidator(t *testing.T) {
 	raw, err := os.ReadFile("config.json")
 	if err != nil {
@@ -1065,7 +1076,7 @@ func TestUT14_AsyncProbeAbortOnChildExitAndNoDialOKPingPong(t *testing.T) {
 	<-done
 }
 
-// UT-15: Pre-Traffic Boot Quality Gate — fast boot acceptance, cold-boot preservation, poisoned boot re-roll.
+// UT-15: Pre-Traffic Boot Quality Gate â€” fast boot acceptance, cold-boot preservation, poisoned boot re-roll.
 func TestUT15_BootQualityGateAndSlowBootParity(t *testing.T) {
 	cfg := DefaultConfig()
 
@@ -1235,7 +1246,7 @@ func TestUT15_BootQualityGateAndSlowBootParity(t *testing.T) {
 	}
 }
 
-// UT-16: Phase-5 Regression Suite — wanProgressRecent bounded veto, EcoQoS hooks, ProxyServer.Stop(true) <300ms.
+// UT-16: Phase-5 Regression Suite â€” wanProgressRecent bounded veto, EcoQoS hooks, ProxyServer.Stop(true) <300ms.
 func TestUT16_Phase5Regressions_WanVeto_ChildQoS_FastStop(t *testing.T) {
 	socks := startMockSOCKS5Server(t, socksModeNormal)
 	defer socks.Close()
