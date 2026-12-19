@@ -132,7 +132,12 @@ func (p *HTTPProxy) accept() {
 }
 func proxyError(c net.Conn, code int) {
 	_ = c.SetWriteDeadline(time.Now().Add(time.Second))
-	fmt.Fprintf(c, "HTTP/1.1 %d %s\r\nConnection: close\r\nContent-Length: 0\r\n\r\n", code, http.StatusText(code))
+	_, _ = fmt.Fprintf(c, "HTTP/1.1 %d %s\r\nConnection: close\r\nContent-Length: 0\r\n\r\n", code, http.StatusText(code))
+	if half, ok := c.(interface{ CloseWrite() error }); ok {
+		_ = half.CloseWrite()
+	}
+	_ = c.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+	_, _ = io.CopyN(io.Discard, c, 64*1024)
 }
 
 // Reject ambiguous framing before net/http normalizes Transfer-Encoding.

@@ -78,9 +78,9 @@ func TestV730_HTTP_SaturationPanicAndDrain(t *testing.T) {
 	for range cap(p.slots) {
 		p.slots <- struct{}{}
 	}
-	got, _ := exchange730(p, connect730("example.org:443"))
-	if !strings.Contains(got, "503") {
-		t.Fatal("expected overload")
+	got, err := exchange730(p, connect730("example.org:443"))
+	if err != nil || !strings.Contains(got, "503") {
+		t.Fatalf("expected overload: got=%q err=%v", got, err)
 	}
 	for range cap(p.slots) {
 		<-p.slots
