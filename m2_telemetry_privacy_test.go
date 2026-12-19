@@ -174,8 +174,8 @@ func testM2MetricWriteFailure(t *testing.T, target telemetryFile, want error) {
 }
 
 func TestM2Mode(t *testing.T) {
-	if BuildVersion != "7.2.2" {
-		t.Fatalf("version %q, want 7.2.2", BuildVersion)
+	if BuildVersion != "v7.3.0" {
+		t.Fatalf("version %q, want v7.3.0", BuildVersion)
 	}
 	cfg := DefaultConfig()
 	cfg.PoolSize = 3

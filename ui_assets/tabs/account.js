@@ -38,8 +38,8 @@ function formatCompactMachine(raw) {
 
 export function createAccountTab(container) {
   container.innerHTML = `
-    <section class="glass-card acct-card-activation" aria-label="Activation">
-      <div class="acct-eyebrow">Activation</div>
+    <section class="glass-card acct-card-activation" aria-label="GitHub Account">
+      <div class="acct-eyebrow">GitHub Account</div>
 
       <div class="acct-user-row">
         <div class="acct-user-ident">
@@ -49,7 +49,15 @@ export function createAccountTab(container) {
         <button id="btn-switch-account" class="btn acct-switch-btn" type="button">Switch Account</button>
       </div>
 
-      <div id="acct-device" role="status" aria-live="polite" hidden></div>
+      <div id="acct-device" hidden>
+        <div id="signin-step" role="status" aria-live="polite"></div>
+        <div id="signin-code-row" hidden>
+          <code class="mono" id="signin-code"></code>
+          <button class="btn btn-sm" id="copy-code" type="button">Copy Code</button>
+          <button class="btn btn-sm" id="auth-browser" type="button">Open Browser</button>
+        </div>
+        <button type="button" class="btn btn-sm" id="cancel-signin">Cancel Sign-In</button>
+      </div>
       <div id="acct-path" hidden></div>
       <div class="acct-cs-block">
         <div class="acct-cs-label-row">
@@ -68,6 +76,33 @@ export function createAccountTab(container) {
       </div>
     </section>
 
+    <section class="glass-card transport-card routing-card" aria-label="System Proxy and routing">
+      <div class="acct-eyebrow">System Proxy</div>
+      <div class="transport-row">
+        <div>Auto System Proxy<p>No Admin · Browsers &amp; desktop apps</p></div>
+        <button type="button" id="sw-sys-proxy" class="transport-switch" role="switch" aria-label="Auto System Proxy" aria-checked="false"><span class="transport-switch-thumb" aria-hidden="true"></span></button>
+      </div>
+      <div class="transport-row">
+        <div>Bypass Iran &amp; LAN<p>Direct for .ir, banks &amp; local network</p></div>
+        <button type="button" id="sw-bypass-iran" class="transport-switch" role="switch" aria-label="Bypass Iran and LAN" aria-checked="true"><span class="transport-switch-thumb" aria-hidden="true"></span></button>
+      </div>
+      <details class="route-options">
+        <summary>Custom Bypass &amp; Endpoints</summary>
+        <label class="acct-field-label" for="bypass-list">Custom Bypass Domains</label>
+        <div class="transport-editor">
+          <textarea class="text-input mono transport-input" id="bypass-list" placeholder="example.org, 10.8.0.0/16" rows="2" spellcheck="false"></textarea>
+          <button type="button" class="btn" id="bypass-save">Save</button>
+        </div>
+        <p>Use commas or new lines. LAN stays direct even when Iran bypass is off.</p>
+        <div class="endpoint-row">
+          <span>Local Endpoints</span>
+          <button type="button" class="btn btn-sm mono" id="copy-socks">SOCKS5 :1080</button>
+          <button type="button" class="btn btn-sm mono" id="copy-http">HTTP :1084</button>
+        </div>
+        <button type="button" class="btn" id="repair-system">Repair Windows Proxy</button>
+      </details>
+    </section>
+
     <section class="glass-card acct-card-prefs" aria-label="Preferences">
       <div class="acct-eyebrow">Preferences</div>
 
@@ -81,23 +116,26 @@ export function createAccountTab(container) {
       </div>
 
       <div id="acct-traffic-viz" class="traffic-viz" data-mode="balanced" aria-live="polite">
-        <svg class="traffic-viz-svg" width="142" height="28" viewBox="0 0 142 28" fill="none" aria-hidden="true">
+        <svg class="traffic-viz-svg" width="142" height="32" viewBox="0 0 142 32" fill="none" aria-hidden="true">
           <defs>
             <clipPath id="tv-clip">
-              <rect x="2" y="2" width="138" height="24" rx="4"/>
+              <rect x="2" y="2" width="138" height="28" rx="4"/>
             </clipPath>
           </defs>
           <g clip-path="url(#tv-clip)">
-            <line class="tv-rail tv-rail-1" x1="6" y1="9" x2="136" y2="9" stroke-width="2" stroke-linecap="round"/>
-            <line class="tv-rail tv-rail-2" x1="6" y1="19" x2="136" y2="19" stroke-width="2" stroke-linecap="round"/>
-            <rect class="tv-pulse tv-pulse-1a" x="0" y="7.5" width="16" height="3" rx="1.5"/>
-            <rect class="tv-pulse tv-pulse-1b" x="0" y="7.5" width="12" height="3" rx="1.5"/>
-            <rect class="tv-pulse tv-pulse-2a" x="0" y="17.5" width="16" height="3" rx="1.5"/>
-            <rect class="tv-pulse tv-pulse-2b" x="0" y="17.5" width="12" height="3" rx="1.5"/>
-            <circle class="tv-anchor-ring" cx="128" cy="9" r="4" fill="none" stroke-width="1.6"/>
+            <line class="tv-rail tv-rail-1" x1="6" y1="7" x2="136" y2="7" stroke-width="2" stroke-linecap="round"/>
+            <line class="tv-rail tv-rail-2" x1="6" y1="16" x2="136" y2="16" stroke-width="2" stroke-linecap="round"/>
+            <line class="tv-rail tv-rail-3" x1="6" y1="25" x2="136" y2="25" stroke-width="2" stroke-linecap="round"/>
+            <rect class="tv-pulse tv-pulse-1a" x="0" y="5.5" width="16" height="3" rx="1.5"/>
+            <rect class="tv-pulse tv-pulse-1b" x="0" y="5.5" width="12" height="3" rx="1.5"/>
+            <rect class="tv-pulse tv-pulse-2a" x="0" y="14.5" width="16" height="3" rx="1.5"/>
+            <rect class="tv-pulse tv-pulse-2b" x="0" y="14.5" width="12" height="3" rx="1.5"/>
+            <rect class="tv-pulse tv-pulse-3a" x="0" y="23.5" width="16" height="3" rx="1.5"/>
+            <rect class="tv-pulse tv-pulse-3b" x="0" y="23.5" width="12" height="3" rx="1.5"/>
+            <circle class="tv-anchor-ring" cx="128" cy="16" r="4" fill="none" stroke-width="1.6"/>
           </g>
         </svg>
-        <span id="acct-traffic-caption" class="traffic-viz-caption">Dual-lane &middot; Higher speed</span>
+        <span id="acct-traffic-caption" class="traffic-viz-caption">Tri-lane · Higher speed</span>
       </div>
 
       <div class="acct-divider" role="separator"></div>
@@ -113,11 +151,20 @@ export function createAccountTab(container) {
       </div>
 
       <button id="btn-stop-server" class="btn btn-danger acct-stop-btn" type="button">Stop Server</button>
+      <div class="acct-quota-row">
+        <div class="acct-quota-left">
+          <span id="acct-quota-idle" class="acct-quota-idle">Server status</span>
+          <span id="quota-state-pill" class="badge-pill" hidden></span>
+          <span id="quota-machine" class="acct-quota-machine tabular-nums num" hidden></span>
+        </div>
+        <button id="btn-check-quota" class="btn acct-quota-btn" type="button">Check Quota</button>
+      </div>
+      <div id="acct-quota-detail" class="acct-quota-detail tabular-nums num" hidden></div>
     </section>
 
     <details class="glass-card acct-card transport-card" id="card-transport-settings">
       <summary class="transport-summary">
-        <span>Transport &amp; Cellular Survival <small>v7.2</small></span>
+        <span>Transport &amp; Cellular Survival</span>
         <span id="transport-summary-pill" class="transport-pill">Default</span>
       </summary>
       <div class="transport-preset-bar">
@@ -169,17 +216,7 @@ export function createAccountTab(container) {
       <div id="transport-error" class="transport-error" role="alert" hidden></div>
     </details>
 
-    <section class="glass-card acct-card-quota" aria-label="Codespace Quota">
-      <div class="acct-quota-row">
-        <div class="acct-quota-left">
-          <span id="acct-quota-idle" class="acct-quota-idle">Server status</span>
-          <span id="quota-state-pill" class="badge-pill" hidden></span>
-          <span id="quota-machine" class="acct-quota-machine tabular-nums num" hidden></span>
-        </div>
-        <button id="btn-check-quota" class="btn btn-sm acct-quota-btn" type="button">Check Quota</button>
-      </div>
-      <div id="acct-quota-detail" class="acct-quota-detail tabular-nums num" hidden></div>
-    </section>
+
   `;
 
   const userDotEl = container.querySelector('#acct-user-dot');
@@ -279,6 +316,44 @@ export function createAccountTab(container) {
   });
   card.querySelector('#btn-save-doh').addEventListener('click', saveDoH);
 
+  const byId = id => container.querySelector('#' + id);
+  const bypass = byId('bypass-list');
+  let bypassDirty = false;
+  let lastSubmission;
+  let routes = {};
+  function renderRoutes(snap) {
+    routes = snap.proxyHealth || {};
+    byId('sw-sys-proxy').setAttribute('aria-checked', String(routes.desiredMode === 'system_proxy'));
+    byId('sw-bypass-iran').setAttribute('aria-checked', String(routes.bypassIranLan !== false));
+    for (const [id, label, addr] of [
+      ['copy-socks', 'SOCKS5', routes.socksAddr || '127.0.0.1:1080'],
+      ['copy-http', 'HTTP', routes.httpAddr || '127.0.0.1:1084'],
+    ]) {
+      const btn = byId(id);
+      btn.title = 'Copy ' + addr;
+      btn.dataset.addr = addr;
+      btn.textContent = label + ' :' + addr.split(':').pop();
+    }
+    if (!bypassDirty && document.activeElement !== bypass) bypass.value = snap.customBypass || '';
+  }
+  byId('sw-sys-proxy').onclick = () => bridge.post('set_routing', { enabled: routes.desiredMode !== 'system_proxy' });
+  byId('sw-bypass-iran').onclick = () => bridge.post('set_routing', { iran: routes.bypassIranLan === false });
+  byId('repair-system').onclick = () => bridge.post('repair_system_proxy');
+  bypass.oninput = () => { bypassDirty = true; };
+  byId('bypass-save').onclick = () => {
+    lastSubmission = bypass.value;
+    bridge.post('set_routing', { custom: lastSubmission });
+  };
+  bridge.on('routing_saved', () => {
+    if (lastSubmission === bypass.value) bypassDirty = false;
+  });
+  for (const id of ['copy-socks', 'copy-http']) {
+    byId(id).onclick = () => bridge.post('copy_text', { text: byId(id).dataset.addr });
+  }
+  byId('copy-code').onclick = () => bridge.post('copy_auth_code');
+  byId('auth-browser').onclick = () => bridge.post('open_auth_browser');
+  byId('cancel-signin').onclick = () => bridge.post('cancel_switch_account');
+
   let lastServerCodespace = '';
   let inputDirty = false;
 
@@ -300,8 +375,8 @@ export function createAccountTab(container) {
     setActiveSegment(routingGroup, 'data-profile', mode);
     trafficViz.dataset.mode = mode;
     trafficCaption.textContent = mode === 'sticky'
-      ? 'Single-lane \u00b7 Max stability'
-      : 'Dual-lane \u00b7 Higher speed';
+      ? 'Single-lane · Max stability'
+      : 'Tri-lane · Higher speed';
   }
 
   function submitCodespace() {
@@ -386,10 +461,26 @@ export function createAccountTab(container) {
       if (!inputDirty && document.activeElement !== csInput && csInput.value !== incomingCs) {
         csInput.value = incomingCs;
       }
-      const prompt = container.querySelector('#acct-device');
-      prompt.hidden = !snap.deviceCode;
-      prompt.textContent = snap.deviceCode
-        ? 'Enter ' + snap.deviceCode + ' at github.com/login/device in your browser.' : '';
+      renderRoutes(snap);
+      const phase = snap.reauthPhase || 'starting';
+      const code = snap.deviceCode || '';
+      const busy = isReauthing || ['starting','awaiting_code','awaiting_browser','verifying'].includes(snap.reauthPhase);
+      const labels = {
+        starting: 'Preparing secure GitHub sign-in…',
+        awaiting_code: 'Requesting a one-time sign-in code…',
+        awaiting_browser: snap.deviceCodeCopied ? 'Code copied! Paste it in your browser.' : 'Enter this code at github.com/login/device.',
+        verifying: 'Verifying account and permissions…',
+        error: snap.authError || 'Sign-in failed. Please retry.',
+      };
+      byId('acct-device').hidden = !busy && phase !== 'error';
+      byId('acct-device').dataset.phase = phase;
+      const step = labels[phase] || '';
+      if (byId('signin-step').textContent !== step) byId('signin-step').textContent = step;
+      byId('signin-code-row').hidden = !busy || !code;
+      byId('signin-code').textContent = busy ? code : '';
+      byId('cancel-signin').hidden = !busy;
+      switchBtn.disabled = busy;
+      if (phase === 'error') switchBtn.textContent = 'Retry Sign-In';
       const path = container.querySelector('#acct-path');
       path.hidden = !snap.transportStatus;
       path.textContent = snap.transportStatus || '';
@@ -413,7 +504,7 @@ export function createAccountTab(container) {
       stopServerBtn.textContent = isStoppingServer ? 'Stopping Server\u2026' : 'Stop Server';
 
       const loading = Boolean(snap.quotaBusy || snap.quotaLoading || snap.quotaChecking);
-      quotaBtn.disabled = loading;
+      quotaBtn.disabled = loading || busy;
       quotaBtn.textContent = loading ? 'Checking\u2026' : 'Check Quota';
 
       const errText = snap.quotaError ? String(snap.quotaError).trim() : '';

@@ -1,0 +1,4 @@
+# The embedded UI and resource files have byte-level regression tests.
+* -text
+*.ico binary
+*.syso binary

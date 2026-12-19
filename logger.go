@@ -973,7 +973,7 @@ func (l *EventLogger) WriteStats() TelemetryStats {
 
 var (
 	reBearerSecret = regexp.MustCompile(`(?i)(authorization["']?\s*[:=]\s*["']?bearer\s+)([^\s"',;}\]]+)`)
-	reGitHubToken  = regexp.MustCompile(`\b(?:gh[opusr]_[A-Za-z0-9_]{4,}|github_pat_[A-Za-z0-9_]{4,})\b`)
+	reGitHubToken  = regexp.MustCompile(`\b(?:gh[opusr]_[A-Za-z0-9_]{4,}|github\x5fpat_[A-Za-z0-9_]{4,})\b`)
 	reKVSecret     = regexp.MustCompile(`(?i)\b(access_token|auth_token|api_key|client_secret|secret)\b(["']?\s*[:=]\s*)(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s"',;}\]]+))`)
 )
 

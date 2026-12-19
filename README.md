@@ -1,138 +1,150 @@
-# NetShaper
+# NetShaper for Windows
 
-NetShaper is a zero-CGO Go desktop utility and SOCKS5 proxy supervisor for Windows 11. It manages a pool of staggered `gh codespace ssh -D` tunnels behind a single local SOCKS5 endpoint (`127.0.0.1:1080`) so connections stay usable on high-jitter links, cellular networks with DNS tampering or SNI inspection, aggressive CG-NAT timeouts, and constrained PMTU paths.
+NetShaper is a single-binary, zero-CGO Go desktop utility and proxy supervisor for Windows 11 (x64). It maintains an adaptive three-tunnel pool of `gh codespace ssh -D` workers behind local HTTP (`127.0.0.1:1084`) and SOCKS5 (`127.0.0.1:1080`) listeners, with optional no-admin Windows System Proxy integration and built-in Iran/LAN bypass routing.
 
-## Why It Exists
+## Why NetShaper Exists
 
-Running a plain `gh codespace ssh -D` session directly on unstable or filtered networks usually breaks down in a few recurring ways:
+Running a raw `gh codespace ssh -D` tunnel on unstable Wi-Fi, cellular hotspots, or aggressive CG-NAT links breaks down in predictable ways:
 
-- **DNS poisoning and blocked DoH**: ISP resolvers return sinkhole IPs for GitHub and Azure relay domains, while plain unfragmented TLS connections to public DoH servers get reset or injected with non-TLS responses.
-- **SNI inspection on relay handshakes**: Standard single-record TLS ClientHello packets to cloud relay endpoints stall or reset on mobile carriers.
-- **Silent CG-NAT drops**: Idle TCP sockets disappear after ~15 seconds without a `FIN` or `RST`, leaving zombie tunnels until manually restarted.
-- **Relay lane variance and low PMTU**: One TCP 5-tuple can sit at 1500+ ms RTT with packet loss while a parallel tunnel on the same link runs at 300 ms. Some relay VIPs also drop large writes unless framing steps down to 1420 B or 8 KiB.
-- **GitHub API rate limits**: Naive reconnect loops burn through GitHub's API budget and trigger HTTP 429 cooldowns or concurrent Codespace start errors.
+- **Silent NAT timeouts:** Idle TCP sessions drop after ~15 seconds without a `RST` or `FIN`, leaving a dead local port until restarted manually.
+- **Relay lane variance:** One SSH connection can land on a congested 2-4 second RTT path while another parallel connection on the same link stays around 200-350 ms.
+- **Low-PMTU stalls:** Constrained carrier and relay links with an effective 576-byte PMTU stall burst writes unless frame sizing adapts.
+- **API rate-limit lockouts:** Naive reconnect loops or simultaneous worker startups trigger GitHub HTTP 429 or concurrent VM-start errors.
+- **Manual proxy friction:** Configuring per-app SOCKS5 settings on Windows is tedious, while leaving a static system proxy behind after a crash breaks normal browsing.
 
-NetShaper handles these layers locally in pure Go: a managed IP-bootstrapped DoH and TLS framing bridge for `gh`/`ssh`, a 3-tunnel adaptive pool with hysteresis and automatic failover, a sliding-window GitHub API guard, Windows Job Object cleanup, and a native WebView2 GUI that runs without spawning console windows.
+NetShaper handles these failure modes automatically from a portable executable with a native WebView2 interface.
 
-## Architecture Overview
+## Traffic Architecture
 
 ```text
-Local Client (Browser / App)
+Browser / Desktop App
         |
-        v
-NetShaper Local SOCKS5 (127.0.0.1:1080)
-        |
-        +---> Adaptive 3-Tunnel Pool (127.0.0.1:1081 .. :1083)
-        |         |
-        |         v
-        |     LocalTransportBridge (loopback HTTPS_PROXY)
-        |         |-- Tiered IP-DoH Pool (Fragmented TLS) + Layer-2 Fallback
-        |         |-- Early-Byte TLS ClientHello Framing (Split2B -> S15/S16)
-        |         v
-        |     3 Staggered gh codespace ssh -D Workers (Windows Job Object)
-        |         |
-        |         v
-        +---> GitHub Codespace Relay ---> Internet
+        +---> 127.0.0.1:1084 (Native HTTP / HTTPS CONNECT Proxy)
+        |           |
+        |           +---> Direct (LAN, .local, .ir, domestic services, custom bypass)
+        |           |
+        |           +---> 127.0.0.1:1080 (Local SOCKS5 Multiplexer)
+        |                       |
+App with SOCKS5 ----------------+
+                                |
+                                v
+                  TunnelPool (3 SSH Workers)
+                  127.0.0.1:1081 .. :1083
+                                |
+                                v
+                   GitHub Codespace Relay
+                   (gh codespace ssh -D)
 ```
 
-## What's New in v7.2.2
+- `127.0.0.1:1084`: Native HTTP/1.1 proxy with `CONNECT` (HTTPS) and WebSocket `101` upgrade support. Enforces bypass rules, loop protection, and connection admission limits (`256` total, `64` slots reserved for direct traffic so tunneled congestion cannot stall local or domestic sites).
+- `127.0.0.1:1080`: Local SOCKS5 endpoint for applications that configure their own proxy. Enable remote DNS in the client when available.
+- `127.0.0.1:1081`-`1083`: Private loopback worker ports used internally by the tunnel pool. Keep these ports free.
 
-- **Fragmented IP-DoH Resolver Pool**: Bootstraps DNS directly over IP endpoints (`Cloudflare`, `Quad9`, `Google`, and corrected `OpenDNS 146.112.41.2`) with proper HTTP authority headers and fragmented TLS handshakes, backed by an automatic Layer-2 fallback (`Electro`, `Shecan`) when DoH is unreachable.
-- **Early-Byte TLS ClientHello Framing**: Supports proactive early-byte record splitting (`Split2B`, `Split1B`, `Split5B`, `Delay2`, `S15`, `S16`, `Multi8`) while keeping Go's default TLS curve preferences intact for Azure relay compatibility.
-- **Cellular Survival Controls in the GUI**: All managed transport, DoH, TLS framing, adaptive flow budget, upload pacing (`1420 B`), health confirmation, and region scoring flags are wired into the **Account** tab, including a one-click **Iran Cellular Preset**.
-- **Zero-Console Windows GUI**: Compiled as a native `WINDOWS_GUI` binary (`kernel32.dll` import hygiene, no MinGW runtime dependencies). Every child process runs hidden via `CREATE_NO_WINDOW`, and GitHub browser login displays the device code inside the local UI instead of popping open a terminal window.
-- **Same-Subnet Network Handoff & Longer Cellular Deadlines**: Handles Wi-Fi to cellular switches cleanly (even across matching private subnets) and raises cold handshake/first-byte deadlines (`7–8s`) so cellular TCP SYN retransmissions do not trigger false disconnects.
-- **Privacy-Safe Log Exports**: Active logs and exported diagnostic bundles redact usernames, tokens, ephemeral login codes, and Codespace identifiers automatically.
+## Features
 
-## Core Features
+- **Tri-Lane Tunnel Pool (`PoolSize = 3`):** Boots `tunnel-1` to `HEALTHY` first, then staggers `tunnel-2` and `tunnel-3` to avoid concurrent VM-start races. Supports **Balanced** (3-way Power-of-Two-Choices with hysteresis) and **Sticky** (single-lane stability with automatic failover) routing modes.
+- **No-Admin Windows System Proxy:** One-click globe toggle under the Timer on Home (or **Auto System Proxy** in Settings). Applies per-user WinINet LAN settings only while the tunnel is healthy and never requires UAC elevation.
+- **Crash-Safe WinINet Recovery:** Records your previous Windows proxy and PAC settings in a two-phase local journal (`%AppData%\NetShaper\proxy_restore_state.json`) with process PID + creation-time ownership checks. If another proxy or PAC script is active, NetShaper asks before temporarily replacing it. On disconnect, exit, Windows logoff, or relaunch after an abrupt crash, it restores your original settings without overwriting unrelated edits made by other apps.
+- **Smart Iran & LAN Bypass:** Enabled by default. Private networks (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, link-local, `.local`, `.lan`, `home.arpa`), `.ir` domains, and common domestic services connect directly. Add up to `1024` custom domain suffixes or CIDRs in **Settings -> Custom Bypass & Endpoints**.
+- **Guided GitHub Sign-In (`Switch Account`):** Single-step `gh auth login` with the `codespace` scope, automatic clipboard copy of the one-time device code, browser handoff to `github.com/login/device`, and instant cancellation.
+- **Transport & Cellular Survival Controls:** Optional managed TLS/DoH bridge, ClientHello split framing, adaptive concurrency governor, dynamic PMTU-576 step-down, slow-lane soft draining, and GitHub API sliding-window guard.
+- **Desktop Controls & Privacy:** Auto-disconnect timer, on-disconnect Codespace policy (`Ask`, `Stop`, `Keep`), on-demand quota check, Windows system tray quick controls, light/dark themes, and privacy-redacted structured log export.
 
-- **Staggered 3-Tunnel Pool (`PoolSize = 3`)**: Brings `tunnel-1` online first, then boots `tunnel-2` and `tunnel-3` with a configurable stagger (`2.5s`) to avoid concurrent VM-start races.
-- **Balanced & Sticky Routing**: Supports 3-way Power-of-Two-Choices (P2C) load balancing and Sticky primary routing with ranked hot standbys (`ACTIVE`, `BACKUP`, `STANDBY`), Schmitt-trigger hysteresis, `lossy_peer_avoided` auto-switching, and cascading failover.
-- **GitHub API WAF Guard**: Tracks 5-minute and 1-hour call budgets (`25/5m` and `100/1h` at `PoolSize >= 3`), reserves emergency recovery slots, refunds pre-network aborts, and applies jittered cooldowns on HTTP 429.
-- **Bounded Shutdown & Orphan Prevention**: Uses Windows Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) and ordered port cleanup so closing the app never leaves background `ssh.exe` or `gh.exe` processes behind.
-- **Frameless Windows 11 WebView2 UI**: Light and dark themes, live tunnel status cards, copyable terminal view, auto-disconnect timer, system tray controls, and `TrySuspend()` idle behavior when minimized to tray.
+## Release History
+
+### v7.3.0
+- Added native pure-Go HTTP/HTTPS proxy listener on `127.0.0.1:1084` (configurable via `--http-port`) with `CONNECT`, WebSocket upgrade, request-smuggling rejection, and DNS-rebinding protection.
+- Added no-admin Windows System Proxy manager (`WinINet`) with two-phase crash-recovery journal, foreign-proxy consent prompt, startup orphan recovery, Windows logoff handling, and **Repair Windows Proxy** controls in Settings and the system tray.
+- Added **Bypass Iran & LAN** routing policy (server-side and Windows `ProxyOverride`) plus custom domain/CIDR bypass editor.
+- Rebuilt **Switch Account** into a single-step device login flow with Windows clipboard copy, direct browser launch, live phase status, and cancellation.
+- Fixed DoH `FramingSplit2` plaintext `HTTP/` retry handling (`managed_tls.go`) and routed all control `gh` commands through the managed transport bridge when enabled.
+- Updated UI: renamed **Account** tab to **Settings**, added icon-only System Proxy globe under Timer, live proxy health/reset pill on Home, **Tri-lane** 3-rail traffic animation, moved **Check Quota** under **Stop Server**, and added Step 6 (**System Proxy & TUN Mode**) in Help.
+
+### v7.2.2
+- Added resilient managed transport layer, DoH/DNS multi-tier resolver fallback, TLS ClientHello framing strategies, and cellular survival presets.
+- Hardened telemetry redaction (`privacy_version: 2`) across live logs, rotated `.jsonl.gz` archives, and diagnostic exports.
+- Added deterministic zero-CGO PE binary hygiene verification (`asInvoker`, minimal imports).
+
+### v7.2.1
+- Added **Transport & Cellular Survival** settings panel with accessible toggle switches and persistent portable preferences.
+- Improved Codespace quota reporting and billing-limit guardrails.
+
+### v7.1.0
+- Introduced default 3-tunnel staggered pool (`1081`-`1083`), 3-way P2C Balanced and anti-flap Sticky routing, slow-lane soft draining, and dynamic PMTU-576 mitigation.
+- Added WebView2 Windows 11 desktop shell, auto-disconnect timer, tray menu, and OS Job Object child-process cleanup.
 
 ## Requirements
 
-- **Windows 11 (x64)** with Microsoft Edge WebView2 Runtime (pre-installed on Windows 11)
-- **GitHub CLI (`gh`)** installed and available on `PATH`
-- **Go 1.24+** (only required if building from source; `CGO_ENABLED=0`, no C compiler needed for release builds)
-- A GitHub account with a Codespace and authenticated CLI session:
+- **OS:** Windows 11 x64 (or Windows 10 x64 with Microsoft Edge WebView2 Runtime installed)
+- **GitHub CLI (`gh`):** Installed and available in `PATH` ([cli.github.com](https://cli.github.com/))
+- **Windows OpenSSH Client (`ssh.exe`):** Included by default on Windows 10/11
+- **GitHub Account:** With access to at least one GitHub Codespace you own
 
-```powershell
-gh auth login
-gh auth refresh -h github.com -s codespace
-```
+## Installation and First Connection
 
-## Download or Build
-
-### Prebuilt Binary
-
-Download `NetShaper.exe` and `SHA256SUMS.txt` from the [Releases](https://github.com/ahmadZMVD/NetShaper-Win/releases) page, then verify the hash in PowerShell:
+1. Download `NetShaper.exe` and `SHA256SUMS.txt` from the [Releases](https://github.com/ahmadZMVD/NetShaper-Win/releases) page.
+2. Verify the download hash in PowerShell:
 
 ```powershell
 Get-FileHash .\NetShaper.exe -Algorithm SHA256
+Get-Content .\SHA256SUMS.txt
 ```
 
-### Build from Source (Windows PowerShell)
+3. Place `NetShaper.exe` in its own folder (it is portable and creates `ui_config.json` next to the executable, or in `%AppData%\NetShaper` if the folder is read-only) and launch it.
+4. Open **Settings** and click **Switch Account**. NetShaper copies the one-time code to your clipboard and opens `https://github.com/login/device`. Paste the code and approve the `codespace` scope.
+5. Start or select a Codespace you own, paste its name into **Settings -> Codespace**, and click **Apply**.
+6. Go to **Home** and press the power button. Wait until the tunnel pool connects.
+7. Click the **globe icon** below the Timer (or toggle **Auto System Proxy** in **Settings**) to route Windows browsers and desktop apps through NetShaper automatically. Click the globe again to return to manual mode.
+
+> Only approve GitHub device sign-ins that you started. GitHub's terms of service, organization policies, and Codespaces usage quotas apply.
+
+## Using With Browsers, Apps, and External TUN Clients
+
+- **Chrome / Edge / System-aware apps:** Work automatically when **Auto System Proxy** is active.
+- **Firefox / Telegram / VS Code / Extensions:** Either set them to follow system proxy settings, or point them manually to `127.0.0.1:1084` (HTTP) or `127.0.0.1:1080` (SOCKS5). Copy either address from **Settings -> Custom Bypass & Endpoints**.
+- **Games, CLI tools, and apps that ignore Windows proxy settings (External TUN Mode):**
+  1. Connect NetShaper with **System Proxy turned OFF**.
+  2. In `v2rayN`, `sing-box`, or `Hiddify`, add a `SOCKS5` outbound pointing to `127.0.0.1:1080`.
+  3. Add direct process bypass rules for `NetShaper.exe`, `gh.exe`, and `ssh.exe` before enabling TUN to prevent routing loops.
+  4. Note: SSH `-D` tunnels carry **TCP only** (no native UDP). Native TUN is planned for a future release.
+
+## Configuration and CLI Flags
+
+Common optional command-line flags when launching `NetShaper.exe`:
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--http-port` | `1084` | Loopback HTTP/HTTPS proxy port (must not overlap `1080`-`1083` or `10808`). |
+| `--local-port` | `1080` | Loopback SOCKS5 multiplexer port. |
+| `--pool-size` | `3` | Number of SSH tunnel workers (`1`-`3`). |
+| `--version` | - | Print build version and exit. |
+
+Preferences are saved in `ui_config.json` (existing `netshaper_ui.json` files from `v7.2.x` are read automatically on upgrade).
+
+## Recovery and Troubleshooting
+
+- **Another VPN or PAC script is active:** NetShaper detects existing Windows proxy settings and prompts before temporarily replacing them. Declining keeps your existing settings untouched.
+- **Abrupt crash or power loss while System Proxy was active:** Reopen `NetShaper.exe` once to run automatic startup recovery, or open **Settings -> Custom Bypass & Endpoints -> Repair Windows Proxy** (also available from the system tray right-click menu).
+- **Keep recovery state private:** `%AppData%\NetShaper\proxy_restore_state.json` stores your pre-existing proxy/PAC settings during an active session; do not share it publicly.
+- **Disconnecting vs. stopping compute:** Disconnecting closes the local tunnels, while the remote Codespace may stay running depending on **Settings -> Preferences -> On Disconnect** (`Ask`, `Stop`, or `Keep`). Use **Stop Server** to shut down the remote VM immediately and save core-hours.
+
+## Building From Source
+
+Requires Windows 10/11 x64 and Go `1.27.1` (matching `.github/workflows/release.yml`):
 
 ```powershell
-$env:CGO_ENABLED = "0"
-$env:GOOS = "windows"
-$env:GOARCH = "amd64"
-go build -trimpath -ldflags "-H=windowsgui -s -w -X main.BuildVersion=v7.2.2" -o NetShaper.exe .
-.\NetShaper.exe
-```
+$env:CGO_ENABLED = '0'
+$env:GOOS = 'windows'
+$env:GOARCH = 'amd64'
 
-### Headless Mode (Windows / Linux / macOS)
-
-```bash
-CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.BuildVersion=v7.2.2" -o netshaper .
-./netshaper --headless -codespace your-codespace-name
-```
-
-## Basic Usage
-
-1. Launch `NetShaper.exe` and open the **Account** tab to select or enter your Codespace name.
-2. On standard Wi-Fi, the default settings work out of the box. On restricted cellular networks, open **Transport & Cellular Survival** under **Account** and click **Iran Cellular Preset** (enable **Diagnostic Telemetry** if you want detailed transport logs).
-3. Point your browser or local proxy client to `SOCKS5` at `127.0.0.1:1080` with remote DNS enabled.
-4. Minimizing hides the window to the system tray (`~0%` idle UI CPU). Right-click the tray icon to toggle the tunnel, copy the proxy address, or exit cleanly.
-
-## Configuration Reference
-
-All common options can be set in the GUI, via CLI flags, or via environment variables. Run `NetShaper.exe -h` for the complete list.
-
-| Flag | Environment Variable | Default | Description |
-| :--- | :--- | :--- | :--- |
-| `-codespace` | `NETSHAPER_CODESPACE` | `my-codespace` | Target GitHub Codespace name |
-| `-local-port` | `NETSHAPER_LOCAL_PORT` | `1080` | Local SOCKS5 listen port |
-| `-gh-port` | `NETSHAPER_GH_PORT` | `1081` | Base port for upstream `ssh -D` workers |
-| `-pool-size` | `NETSHAPER_POOL_SIZE` | `3` | Parallel SSH tunnel workers (`1..4`) |
-| `-worker-boot-stagger` | `NETSHAPER_WORKER_BOOT_STAGGER` | `2.5s` | Delay between starting secondary workers |
-| `-routing-profile` | `NETSHAPER_ROUTING_PROFILE` | `balanced` | Routing mode (`balanced` or `sticky`) |
-| `-max-conns` | `NETSHAPER_MAX_CONNS` | `64` | Global max concurrent SSH channels |
-| `-per-tunnel-max-conns` | `NETSHAPER_PER_TUNNEL_MAX_CONNS` | `32` | Max concurrent SSH channels per worker |
-| `-managed-transport` | `NETSHAPER_MANAGED_TRANSPORT` | `true` | Route `gh`/`ssh` control plane through `LocalTransportBridge` |
-| `-compat-tls-framing` | `NETSHAPER_COMPAT_TLS_FRAMING` | `true` | Enable early-byte TLS ClientHello framing ladder |
-| `-doh-resolver-pool` | `NETSHAPER_DOH_RESOLVER_POOL` | `true` | Use IP-bootstrapped fragmented DoH resolver pool |
-| `-stop-on-exit` | `NETSHAPER_STOP_ON_EXIT` | `true` | Stop Codespace on exit if this session started it |
-| `--headless` | `NETSHAPER_HEADLESS` | `false` | Run without launching the desktop GUI |
-
-## Testing
-
-```powershell
-$env:CGO_ENABLED = "0"
 go vet ./...
 go test -count=1 ./...
+go build -trimpath -buildvcs=false -ldflags="-H=windowsgui -s -w -X main.BuildVersion=v7.3.0" -o NetShaper.exe .
+Get-FileHash .\NetShaper.exe -Algorithm SHA256
 ```
 
-With a C toolchain installed (`gcc`), the full race detector suite also passes:
-
-```powershell
-$env:CGO_ENABLED = "1"
-go test -race -count=1 ./...
-```
+Pushing an annotated version tag (`v*`, such as `v7.3.0`) triggers `.github/workflows/release.yml` on `windows-latest`, which runs `go vet`, builds `NetShaper.exe` with `CGO_ENABLED=0`, executes the full test suite including PE binary hygiene checks, generates `SHA256SUMS.txt`, and publishes both assets to GitHub Releases.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT License. See [LICENSE](LICENSE).

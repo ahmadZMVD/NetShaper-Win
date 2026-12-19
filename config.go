@@ -181,6 +181,8 @@ var transportOverrides = map[string]uint16{
 
 // Config holds all runtime parameters for NetShaper v6.4.
 type Config struct {
+	HTTPPort                     uint16
+	HTTPPortExplicit             bool
 	explicitTransportFlags       uint16
 	FlowAdapt                    bool
 	PaceUpload                   bool
@@ -311,6 +313,7 @@ func DefaultConfig() Config {
 		CodespaceName:                DefaultCodespaceName,
 		LocalHost:                    "127.0.0.1",
 		LocalPort:                    DefaultLocalPort,
+		HTTPPort:                     1084,
 		GHHost:                       "127.0.0.1",
 		GHPort:                       DefaultGHPort,
 		PoolSize:                     DefaultPoolSize,
@@ -497,6 +500,7 @@ func ParseConfig(args []string) (Config, error) {
 	// The standard diagnostics echo invalid values and environment-derived defaults.
 	fs.SetOutput(io.Discard)
 
+	httpPort := fs.Uint("http-port", 1084, "Loopback HTTP proxy port")
 	localPort := uint(envOrUint16("NETSHAPER_LOCAL_PORT", cfg.LocalPort))
 	ghPort := uint(envOrUint16("NETSHAPER_GH_PORT", cfg.GHPort))
 
@@ -634,6 +638,15 @@ func ParseConfig(args []string) (Config, error) {
 		return cfg, fmt.Errorf("invalid gh-port: %d", ghPort)
 	}
 	cfg.LocalPort = uint16(localPort)
+	if *httpPort == 0 || *httpPort > 65535 {
+		return cfg, errors.New("invalid HTTP port")
+	}
+	cfg.HTTPPort = uint16(*httpPort)
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "http-port" {
+			cfg.HTTPPortExplicit = true
+		}
+	})
 	cfg.GHPort = uint16(ghPort)
 
 	if err := cfg.Validate(); err != nil {
@@ -706,6 +719,9 @@ func (c Config) Validate() error {
 	}
 	if c.PoolSize < 1 || c.PoolSize > DefaultMaxPoolSize {
 		return fmt.Errorf("pool-size must be in 1..%d, got %d", DefaultMaxPoolSize, c.PoolSize)
+	}
+	if !validHTTPPort(c, c.HTTPPort) {
+		return errors.New("HTTP port overlaps a reserved listener")
 	}
 	if c.WorkerBootStagger < 0 {
 		return fmt.Errorf("worker-boot-stagger must be >= 0, got %s", c.WorkerBootStagger)

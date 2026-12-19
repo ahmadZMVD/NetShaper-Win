@@ -17,7 +17,7 @@ import {
 const TABS = [
   { id: 'home', label: 'Home', panelId: 'panel-home', shortcut: '1', init: createHomeTab },
   { id: 'terminal', label: 'Terminal', panelId: 'panel-terminal', shortcut: '2', init: createTerminalTab },
-  { id: 'account', label: 'Account', panelId: 'panel-account', shortcut: '3', init: createAccountTab },
+  { id: 'account', label: 'Settings', panelId: 'panel-account', shortcut: '3', init: createAccountTab },
   { id: 'help', label: 'Help', panelId: 'panel-help', shortcut: '4', init: createHelpTab },
 ];
 
@@ -48,6 +48,7 @@ function openTimerPopover() {
 
 const homeTab = createHomeTab(document.getElementById('panel-home'), {
   onOpenTimer: () => openTimerPopover(),
+  onSettings: () => switchTab('account'),
 });
 const terminalTab = createTerminalTab(document.getElementById('panel-terminal'));
 const accountTab = createAccountTab(document.getElementById('panel-account'));
@@ -74,6 +75,7 @@ function buildTabs() {
     btn.className = 'tab-btn';
     btn.type = 'button';
     btn.setAttribute('role', 'tab');
+    btn.setAttribute('aria-label', tab.label);
     btn.setAttribute('aria-controls', tab.panelId);
     btn.setAttribute('aria-selected', idx === 0 ? 'true' : 'false');
     btn.tabIndex = idx === 0 ? 0 : -1;
@@ -162,7 +164,7 @@ function normalizeHeaderState(raw) {
   if (s === 'connected' || s === 'running' || s === 'active') return 'connected';
   if (s === 'connecting' || s === 'starting' || s === 'reconnecting') return 'connecting';
   if (s === 'degraded') return 'degraded';
-  if (s === 'reauth' || s === 'auth_required') return 'reauth';
+  if (s === 'reauthing' || s === 'reauth' || s === 'auth_required') return 'reauth';
   if (s === 'error' || s === 'failed') return 'error';
   return 'stopped';
 }
@@ -253,6 +255,10 @@ window.addEventListener('keydown', (e) => {
 bridge.on('snapshot', (msg) => {
   const snap = msg.data || msg;
   if (!snap) return;
+  if (snap.reauthPhase === 'done' && lastSnap?.reauthPhase !== 'done' && snap.githubUser) {
+    showToast('Signed in as @' + snap.githubUser, 'success');
+  }
+  if (snap.reauthPhase === 'canceled' && lastSnap?.reauthPhase !== 'canceled') showToast('Sign-in canceled');
   lastSnap = snap;
   if (snap.theme === 'light' || snap.theme === 'dark') {
     applyTheme(snap.theme);

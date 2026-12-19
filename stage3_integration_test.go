@@ -857,20 +857,18 @@ func TestStage3_IT05_Pool3UISnapshotBadgesAndStickySync(t *testing.T) {
 	assertStage1NoGoroutineLeak(t, baseG)
 }
 
-// IT3-06: BuildVersion=="7.2.2" + 15 protected UI files including intentional v7.2.2 updates match
-// artifacts/stage3_baseline_sha256.json byte-for-byte + home.js & shell.css dynamic 3-card invariants.
+// IT3-06: BuildVersion=="v7.3.0" + 15 protected UI files including intentional vv7.3.0 updates match
+// v730AssetSHA256 byte-for-byte + home.js & shell.css dynamic 3-card invariants.
 func TestStage3_IT06_FullStage1AndStage2RegressionZeroDrift(t *testing.T) {
 	baseG := runtime.NumGoroutine()
 
-	if BuildVersion != "7.2.2" {
-		t.Fatalf("IT3-06 BuildVersion=%q, want 7.2.2", BuildVersion)
+	if BuildVersion != "v7.3.0" {
+		t.Fatalf("IT3-06 BuildVersion=%q, want v7.3.0", BuildVersion)
 	}
 
-	manifestRaw, err := os.ReadFile(filepath.Join("artifacts", "stage3_baseline_sha256.json"))
-	if err != nil {
-		t.Fatalf("IT3-06 read stage3_baseline_sha256.json: %v", err)
-	}
-	var baseline map[string]string
+	// v7.3.0 package-local pins replace the external development inventory.
+ manifestRaw:=[]byte(v730AssetSHA256)
+ var baseline map[string]string
 	if err := json.Unmarshal(manifestRaw, &baseline); err != nil {
 		t.Fatalf("IT3-06 parse stage3_baseline_sha256.json: %v", err)
 	}

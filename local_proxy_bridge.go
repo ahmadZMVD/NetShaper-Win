@@ -77,12 +77,15 @@ func (b *LocalTransportBridge) Start(ctx context.Context) error {
 	}
 	b.server = server
 	b.address = listener.Addr().String()
+	port := uint16(listener.Addr().(*net.TCPAddr).Port)
+	bridgePorts.Store(port, true)
 	b.token = token
 	b.auth = "Basic " + base64.StdEncoding.EncodeToString([]byte("ns:"+token))
 	b.wg.Add(1)
 	b.mu.Unlock()
 	go func() {
 		defer b.wg.Done()
+		defer bridgePorts.Delete(port)
 		_ = server.Serve(listener)
 	}()
 	return nil
@@ -107,7 +110,7 @@ func mergeProxyEnvironment(inherited, overrides []string) []string {
 	for _, entry := range inherited {
 		key, _, _ := strings.Cut(entry, "=")
 		switch strings.ToUpper(key) {
-		case "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY":
+		case "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY":
 		default:
 			result = append(result, entry)
 		}

@@ -1069,7 +1069,7 @@ func TestStage2_IT06_StaticAndDynamicPMTU576CopyBuffer(t *testing.T) {
 }
 
 // IT2-07: Stage 1 + Stage 3 UI preservation gate (verifies 15 untouched protected UI files against
-// artifacts/stage2_baseline_sha256.json and DefaultPoolSize==3; ui_bridge.go, ui_assets/shell.css,
+// v730AssetSHA256 and DefaultPoolSize==3; ui_bridge.go, ui_assets/shell.css,
 // and ui_assets/tabs/home.js are scoped Stage 3 dynamic 3-card UI updates).
 func TestStage2_IT07_Stage1AndStage3UIPreservationGate(t *testing.T) {
 	baseG := runtime.NumGoroutine()
@@ -1077,11 +1077,9 @@ func TestStage2_IT07_Stage1AndStage3UIPreservationGate(t *testing.T) {
 		t.Fatalf("IT2-07 scope guard violated: DefaultPoolSize=%d, want 3", DefaultPoolSize)
 	}
 
-	manifestRaw, err := os.ReadFile(filepath.Join("artifacts", "stage2_baseline_sha256.json"))
-	if err != nil {
-		t.Fatalf("IT2-07 read stage2_baseline_sha256.json: %v", err)
-	}
-	var baseline map[string]string
+	// v7.3.0 package-local pins replace the external development inventory.
+ manifestRaw:=[]byte(v730AssetSHA256)
+ var baseline map[string]string
 	if err := json.Unmarshal(manifestRaw, &baseline); err != nil {
 		t.Fatalf("IT2-07 parse stage2_baseline_sha256.json: %v", err)
 	}

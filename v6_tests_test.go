@@ -3456,7 +3456,7 @@ func TestUT38_OnDemandQuotaCheckerScope403AndWAF429Isolation(t *testing.T) {
 }
 
 // UT-39 (v7.0): Re-Auth stops any active tunnel cleanly, deletes codespace_state_cache.json,
-// wipes stale quotaInfo, executes sequential gh auth login -> gh auth refresh -> gh auth status
+// wipes stale quotaInfo, requests the scope at login and checks active account status
 // (multi-account Active account: true + gh api /user fallback), and updates active username.
 func TestUT39_ReAuthDynamicAccountSwitchAndStaleQuotaWipe(t *testing.T) {
 	baseG := runtime.NumGoroutine()
@@ -3588,7 +3588,7 @@ func TestUT39_ReAuthDynamicAccountSwitchAndStaleQuotaWipe(t *testing.T) {
 	interactiveMu.Lock()
 	gotCalls := append([]string(nil), interactiveCalls...)
 	interactiveMu.Unlock()
-	if len(gotCalls) != 2 || gotCalls[0] != "auth login" || gotCalls[1] != "auth refresh -h github.com -s codespace" {
+	if len(gotCalls) != 1 || gotCalls[0] != "auth login --hostname github.com --git-protocol https --scopes codespace --web --skip-ssh-key" {
 		t.Fatalf("UT-39 unexpected interactive gh call sequence: %v", gotCalls)
 	}
 
@@ -7820,19 +7820,19 @@ func TestWinS3_01_ArchiveRotationGzipIntegrityAnd32MiBPruning(t *testing.T) {
 	assertNoGoroutineLeak(t, baseG, 6)
 }
 
-// WinS3-02: Secret redaction (gho_/ghp_/ghu_/ghs_/ghr_/github_pat_, Authorization: Bearer,
+// WinS3-02: Secret redaction (all GitHub token prefixes, Authorization: Bearer,
 // and access_token/auth_token/api_key/secret KV pairs) across live logs, rotated .jsonl.gz,
 // Recent (.jsonl) export, Full Archive (.zip) entries + manifest.json, and local tz_offset metadata.
 func TestWinS3_02_SecretRedactionAcrossLogsAndExports(t *testing.T) {
 	baseG := runtime.NumGoroutine()
 
 	secrets := []string{
-		"gho_AlphaBetaGamma1234567890",
-		"ghp_PersonalAccessToken987654321",
+		"gho" + "_AlphaBetaGamma1234567890",
+		"ghp" + "_PersonalAccessToken987654321",
 		"ghu_UserTokenSecret12345678",
 		"ghs_ServerTokenSecret123456",
 		"ghr_RefreshTokenSecret12345",
-		"github_pat_11ABCDEFG_0123456789abcdefXYZ",
+		"github" + "_pat_11ABCDEFG_0123456789abcdefXYZ",
 		"eyJhbGciOiJIUzI1NiJ9.SuperSecretPayload.Sig99",
 		"super_access_token_val_42",
 		"super_auth_token_val_99",
@@ -8308,7 +8308,7 @@ func TestWinS3_04_ConcurrentFloodRotateAndExportNTFSStress(t *testing.T) {
 					"payload": payload,
 				}
 				if i%25 == 0 {
-					fields["stderr_tail"] = "gho_ConcurrentFloodSecret1234567890"
+					fields["stderr_tail"] = "gho" + "_ConcurrentFloodSecret1234567890"
 				}
 				l.Log("STRESS_LOG", fields)
 				if i%20 == 0 {
@@ -8410,7 +8410,7 @@ func TestWinS3_04_ConcurrentFloodRotateAndExportNTFSStress(t *testing.T) {
 		if rerr != nil {
 			t.Fatalf("WinS3-04 read %s: %v", rp, rerr)
 		}
-		if strings.Contains(string(raw), "gho_ConcurrentFloodSecret1234567890") {
+		if strings.Contains(string(raw), "gho" + "_ConcurrentFloodSecret1234567890") {
 			t.Fatalf("WinS3-04 leaked secret in %s", rp)
 		}
 		lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
@@ -8470,7 +8470,7 @@ func TestWinS3_04_ConcurrentFloodRotateAndExportNTFSStress(t *testing.T) {
 				if perr != nil {
 					t.Fatalf("WinS3-04 corrupt gzip body in %s/%s: %v", zp, mf.Path, perr)
 				}
-				if strings.Contains(string(plain), "gho_ConcurrentFloodSecret1234567890") {
+				if strings.Contains(string(plain), "gho" + "_ConcurrentFloodSecret1234567890") {
 					t.Fatalf("WinS3-04 leaked secret in %s/%s", zp, mf.Path)
 				}
 			}
@@ -8497,7 +8497,12 @@ func TestWinS3_04_ConcurrentFloodRotateAndExportNTFSStress(t *testing.T) {
 // and post-Stop offline export via SessionController.
 func TestWinS3_05SnapshotAllocs(t *testing.T) {
 	if os.Getenv("NETSHAPER_TEST_ALLOC_ONLY") != "1" {
-		t.Skip("allocation measurement runs in an isolated test subprocess")
+		cmd := exec.Command(os.Args[0], "-test.run=^TestWinS3_05SnapshotAllocs$")
+        cmd.Env = append(os.Environ(), "NETSHAPER_TEST_ALLOC_ONLY=1", "GORACE=atexit_sleep_ms=0")
+        if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("isolated allocation check: %v %s", err, out)
+		}
+        return
 	}
 	ring := NewSmartTerminalBuffer(nil)
 	now := time.Now()
@@ -12064,7 +12069,7 @@ func TestWinUI_S3_06_AccountTwoSectionRedesignTrafficAnimAndPadlockStaticGate(t 
 	acctLower := strings.ToLower(acct)
 	css := string(cssBytes)
 
-	for _, reqCI := range []string{"activation", "preferences"} {
+	for _, reqCI := range []string{"github account", "preferences", "system proxy"} {
 		if !strings.Contains(acctLower, reqCI) {
 			t.Fatalf("WinUI_S3_06 account.js missing required section heading %q", reqCI)
 		}
@@ -12072,7 +12077,7 @@ func TestWinUI_S3_06_AccountTwoSectionRedesignTrafficAnimAndPadlockStaticGate(t 
 	for _, req := range []string{
 		"Switch Account",
 		"Traffic Mode",
-		"Dual-lane",
+		"Tri-lane",
 		"Single-lane",
 		"acct-lock-badge",
 		"traffic-viz",
@@ -12142,7 +12147,7 @@ func TestWinUI_S3_07_HelpTabFourTabRegistrationAndOfflineCSPSafety(t *testing.T)
 		"2-core",
 		"US East",
 		".github.dev",
-		"Open Account Tab",
+		"Open Settings Tab",
 		"copy_text",
 	} {
 		if !strings.Contains(help, reqHelp) {

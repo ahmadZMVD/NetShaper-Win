@@ -70,8 +70,24 @@ export function createHelpTab(container, opts = {}) {
           <span class="help-step-num" aria-hidden="true">5</span>
           <h2 class="help-step-title">Sign In &amp; Connect in NetShaper</h2>
         </div>
-        <p class="help-step-body">Paste the Codespace name in Account, sign in once, then connect from Home.</p>
-        <button id="help-open-account" class="btn btn-primary help-cta-btn" type="button">Open Account Tab \u2192</button>
+        <p class="help-step-body">Paste the Codespace name in Settings, sign in once, then connect from Home.</p>
+        <button id="help-open-account" class="btn btn-primary help-cta-btn" type="button">Open Settings Tab →</button>
+      </section>
+
+      <section class="glass-card help-step-card">
+        <div class="help-step-head">
+          <span class="help-step-num" aria-hidden="true">6</span>
+          <h2 class="help-step-title">System Proxy &amp; TUN Mode</h2>
+        </div>
+        <p class="help-step-body">Select the globe under Timer on Home or turn on Auto System Proxy in Settings. No administrator rights are needed. Chrome, Edge, Firefox, VS Code and Telegram can use it when set to follow Windows proxy settings. Local traffic stays direct. Iran bypass is on by default.</p>
+        <h3 class="help-step-title">Need System-Wide TUN Mode?</h3>
+        <p class="help-step-body">For games, command-line tools and apps that ignore the system proxy, use an external TUN client. Native TUN is planned for a future release.</p>
+        <ol class="help-step-body tun-guide">
+          <li>Keep the tunnel connected and turn off System Proxy in NetShaper.</li>
+          <li>In v2rayN, sing-box or Hiddify, add the SOCKS5 endpoint below as the outbound.</li>
+          <li>Route NetShaper.exe, gh.exe and ssh.exe directly to avoid loops. Then enable TUN. This SSH tunnel carries TCP only.</li>
+        </ol>
+        <button type="button" id="help-copy-socks" class="help-url-pill mono" title="Copy SOCKS5 address">127.0.0.1:1080</button>
       </section>
     </div>
   `;
@@ -84,7 +100,7 @@ export function createHelpTab(container, opts = {}) {
 
   const slugNode = document.createElement('span');
   slugNode.className = 'help-url-slug';
-  slugNode.textContent = 'urban-enigma-vp74jxr9vwqhx5vv';
+  slugNode.textContent = 'example-project-1234';
 
   const domainNode = document.createElement('span');
   domainNode.className = 'help-url-domain';
@@ -128,7 +144,9 @@ export function createHelpTab(container, opts = {}) {
     opts.onNavigateTab?.('account');
   });
 
+  const socks = container.querySelector('#help-copy-socks');
+  socks.addEventListener('click', () => bridge.post('copy_text', { text: socks.textContent }));
   return {
-    update() {},
+    update(snap) { socks.textContent = snap.proxyHealth?.socksAddr || '127.0.0.1:1080'; },
   };
 }

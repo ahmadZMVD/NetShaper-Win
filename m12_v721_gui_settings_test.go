@@ -33,7 +33,7 @@ func m12Controller(t *testing.T, cfg Config, path string) *SessionController {
 func TestM12_UIConfigBackwardCompatV71JSON(t *testing.T) {
 	p := m12File(t, `{"codespace_name":"legacy-example","minimize_to_tray":true,"last_account":"demo","stop_policy":"keep","routing_profile":"sticky","theme":"light","future":42}`)
 	got, path := LoadUIConfig("", p)
-	want := UIConfig{CodespaceName: "legacy-example", MinimizeToTray: true, LastAccount: "demo", StopPolicy: "keep", RoutingProfile: "sticky", Theme: "light"}
+	want := UIConfig{extensions: `{"future":42}`, CodespaceName: "legacy-example", MinimizeToTray: true, LastAccount: "demo", StopPolicy: "keep", RoutingProfile: "sticky", Theme: "light"}
 	if path != p || got != want || got.TransportSettings() != (UITransportSettings{}) {
 		t.Fatal("legacy config changed")
 	}
@@ -219,7 +219,7 @@ func TestM12_AccountJSAndCSSStaticInvariants(t *testing.T) {
 			t.Error(s)
 		}
 	}
-	if strings.Count(string(js), `role="switch"`) != 8 || !strings.Contains(string(css), ".transport-switch") {
+	if strings.Count(string(js), `role="switch"`) != 10 || strings.Count(string(js), "data-transport-key=") != 8 || !strings.Contains(string(css), ".transport-switch") {
 		t.Error("missing accessible switches")
 	}
 	for _, s := range []string{"onclick=", "onchange=", "oninput=", "eval(", "new function", "http://", "https://", "<script"} {
@@ -274,7 +274,7 @@ func TestM12_StrictRPC(t *testing.T) {
 }
 
 func TestM12_TelemetryRedactionWithTransportSettings(t *testing.T) {
-	if BuildVersion != "7.2.2" {
+	if BuildVersion != "v7.3.0" {
 		t.Fatal("unexpected transport release version")
 	}
 	const secret = "m12-private-space"

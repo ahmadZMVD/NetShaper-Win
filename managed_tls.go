@@ -140,7 +140,10 @@ func (a *AdaptiveTLSDialer) dialTLS(ctx context.Context, network, target string,
 			return conn, nil
 		}
 		err = e
-		if !eligible || !a.compat || !retryable(e) || group.Err() != nil {
+		var hdr tls.RecordHeaderError
+		plainHTTPDoH := a.doh && strategy == FramingSplit2 && errors.As(e, &hdr) && string(hdr.RecordHeader[:]) == "HTTP/"
+		retry := plainHTTPDoH || (eligible && retryable(e))
+		if !a.compat || !retry || group.Err() != nil {
 			break
 		}
 		a.bridgeOutcome(key, strategy, true)

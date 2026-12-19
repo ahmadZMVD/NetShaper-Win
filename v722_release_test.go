@@ -7,15 +7,24 @@ import (
 	"debug/pe"
 	"encoding/binary"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 )
 
 func TestV722PEBinaryHygiene(t *testing.T) {
-	path := filepath.Join("..", "release", "NetShaper.exe")
+	path := os.Getenv("NETSHAPER_PE_PATH")
+	if path == "" {
+		path = filepath.Join("..", "release", "NetShaper.exe")
+	}
 	if _, e := os.Stat(path); os.IsNotExist(e) && os.Getenv("NETSHAPER_RELEASE_GATE") == "" {
-		t.Skip("build release before binary audit")
+		path = filepath.Join(t.TempDir(), "NetShaper.exe")
+		cmd := exec.Command("go", "build", "-trimpath", "-buildvcs=false", "-ldflags=-H=windowsgui -s -w -X main.BuildVersion=v7.3.0", "-o", path, ".")
+		cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=windows", "GOARCH=amd64")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("PE audit build: %v %s", err, out)
+		}
 	}
 	f, e := pe.Open(path)
 	if e != nil {
@@ -67,7 +76,7 @@ func TestV722PEBinaryHygiene(t *testing.T) {
 		dll := strings.ToLower(string(name[:end]))
 		t.Log(dll)
 		switch dll {
-		case "kernel32.dll", "user32.dll", "advapi32.dll", "ws2_32.dll", "ntdll.dll", "shell32.dll", "gdi32.dll":
+		case "kernel32.dll":
 		default:
 			t.Fatalf("unexpected runtime %q", dll)
 		}

@@ -79,7 +79,8 @@ function tunnelBadgeClass(badge, isStopped) {
 export function createHomeTab(container, opts = {}) {
   container.innerHTML = `
     <section class="glass-card home-hero" aria-label="Tunnel power control">
-      <button id="home-timer-btn" class="hero-timer-pill" type="button" aria-label="Auto-disconnect timer">
+      <div class="hero-floating-stack">
+        <button id="home-timer-btn" class="hero-timer-pill" type="button" aria-label="Auto-disconnect timer">
         <svg class="hero-timer-icon" width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
           <circle cx="8" cy="8.5" r="5.5" stroke="currentColor" stroke-width="1.5"/>
           <path d="M8 5.5v3.2l2.1 1.3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
@@ -87,6 +88,12 @@ export function createHomeTab(container, opts = {}) {
         </svg>
         <span class="hero-timer-label tabular-nums num" id="home-timer-label">Timer</span>
       </button>
+        <button id="home-sysproxy-btn" class="hero-globe" type="button" role="switch" aria-checked="false" aria-label="Toggle System Proxy" title="System Proxy (Off)">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" aria-hidden="true">
+            <circle cx="8" cy="8" r="7"/><ellipse cx="8" cy="8" rx="3" ry="7"/><path d="M1 8h14"/>
+          </svg>
+        </button>
+      </div>
       <div class="power-wrap" id="home-power-wrap" data-state="idle">
         <span class="power-halo" aria-hidden="true"></span>
         <svg class="power-spinner" viewBox="0 0 88 88" aria-hidden="true">
@@ -103,14 +110,11 @@ export function createHomeTab(container, opts = {}) {
       <div class="hero-primary" id="home-hero-primary">
         <span class="hero-status-text" id="home-status-text">Disconnected</span>
         <div class="hero-connected-row" id="home-connected-row" hidden>
-          <button id="btn-copy-proxy" class="proxy-pill" type="button" title="Copy proxy address">
-            <span id="home-proxy-addr">127.0.0.1:1080</span>
-            <svg id="home-copy-icon" width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-              <rect x="5" y="5" width="8.5" height="8.5" rx="2" stroke="currentColor" stroke-width="1.4"/>
-              <path d="M11 5V3.5A1.5 1.5 0 0 0 9.5 2h-6A1.5 1.5 0 0 0 2 3.5v6A1.5 1.5 0 0 0 3.5 11H5" stroke="currentColor" stroke-width="1.4"/>
-            </svg>
-            <svg id="home-check-icon" width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true" hidden>
-              <path d="M3.2 8.4L6.4 11.6L12.8 4.8" stroke="var(--status-green)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          <button id="home-proxy-health-pill" class="proxy-health-pill is-slate" type="button" aria-live="polite" title="Live proxy status">
+            <span class="status-dot is-slate" id="home-proxy-health-dot" aria-hidden="true"></span>
+            <span id="home-proxy-health-label">Proxy · Ready</span>
+            <svg id="home-proxy-reset-icon" class="proxy-reset-icon" width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true" hidden>
+              <path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2.5v2.8h-2.8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
             </svg>
           </button>
           <span class="meta-sep" aria-hidden="true">&middot;</span>
@@ -166,10 +170,11 @@ export function createHomeTab(container, opts = {}) {
   const powerBtn = container.querySelector('#btn-power');
   const statusTextEl = container.querySelector('#home-status-text');
   const connectedRow = container.querySelector('#home-connected-row');
-  const proxyBtn = container.querySelector('#btn-copy-proxy');
-  const proxyAddrEl = container.querySelector('#home-proxy-addr');
-  const copyIconEl = container.querySelector('#home-copy-icon');
-  const checkIconEl = container.querySelector('#home-check-icon');
+  const proxyBtn = container.querySelector('#home-proxy-health-pill');
+  const globe = container.querySelector('#home-sysproxy-btn');
+  const proxyLabel = container.querySelector('#home-proxy-health-label');
+  const dot = container.querySelector('#home-proxy-health-dot');
+  const resetIcon = container.querySelector('#home-proxy-reset-icon');
   const uptimeEl = container.querySelector('#home-uptime');
   const secondaryEl = container.querySelector('#home-secondary');
 
@@ -243,7 +248,7 @@ export function createHomeTab(container, opts = {}) {
   const apiLabelEl = container.querySelector('#home-api-label');
   const apiFillEl = container.querySelector('#home-api-fill');
 
-  let copyResetTimer = null;
+  let health = {};
 
   timerBtn.addEventListener('click', () => {
     opts.onOpenTimer?.();
@@ -253,21 +258,31 @@ export function createHomeTab(container, opts = {}) {
     bridge.post('toggle_power', {});
   });
 
-  proxyBtn.addEventListener('click', () => {
-    bridge.post('copy_proxy', {});
-    proxyBtn.classList.add('is-copied');
-    copyIconEl.hidden = true;
-    checkIconEl.hidden = false;
-    if (copyResetTimer !== null) {
-      window.clearTimeout(copyResetTimer);
-    }
-    copyResetTimer = window.setTimeout(() => {
-      proxyBtn.classList.remove('is-copied');
-      copyIconEl.hidden = false;
-      checkIconEl.hidden = true;
-      copyResetTimer = null;
-    }, 1400);
+  globe.addEventListener('click', () => {
+    bridge.post('set_routing', { enabled: health.desiredMode !== 'system_proxy' });
   });
+  proxyBtn.addEventListener('click', () => {
+    if (health.canQuickReset) bridge.post('repair_and_restart_proxy');
+    else opts.onSettings?.();
+  });
+
+  function renderHealth(h) {
+    health = h || {};
+    const active = health.healthCode === 'active_sysproxy';
+    const wanted = health.desiredMode === 'system_proxy';
+    const color = health.isFault ? 'red' : active ? 'green'
+      : wanted || health.canQuickReset ? 'amber' : 'blue';
+    globe.setAttribute('aria-checked', String(wanted));
+    globe.className = 'hero-globe' + (health.isFault ? ' is-fault' : active ? ' is-active' : wanted ? ' is-pending' : '');
+    globe.title = 'System Proxy (' + (health.isFault ? 'Fault' : active ? 'Active' : wanted ? 'Waiting' : 'Off') + ')';
+    globe.setAttribute('aria-label', 'Toggle ' + globe.title);
+    proxyBtn.className = 'proxy-health-pill is-' + color;
+    proxyBtn.title = health.canQuickReset ? 'Review and repair the proxy' : 'Open proxy settings';
+    dot.className = 'status-dot is-' + color;
+    const label = health.healthLabel || 'Proxy · Ready';
+    if (proxyLabel.textContent !== label) proxyLabel.textContent = label;
+    resetIcon.toggleAttribute('hidden', !health.canQuickReset);
+  }
 
   return {
     update(snap) {
@@ -299,10 +314,12 @@ export function createHomeTab(container, opts = {}) {
       powerBtn.setAttribute('aria-pressed', isConnected || powerState === 'connecting' ? 'true' : 'false');
 
       // Primary row
-      if (isConnected) {
+      renderHealth(snap.proxyHealth);
+      if (isConnected || health.isFault || (isStopped && health.desiredMode === 'system_proxy')) {
         statusTextEl.hidden = true;
         connectedRow.hidden = false;
-        proxyAddrEl.textContent = snap.proxyAddr || '127.0.0.1:1080';
+        uptimeEl.hidden = !isConnected;
+        connectedRow.querySelector('.meta-sep').hidden = !isConnected;
         uptimeEl.textContent = formatUptime(snap.uptimeSec);
       } else {
         connectedRow.hidden = true;

@@ -167,10 +167,12 @@ const (
 	ofnPathMustExist   = 0x00000800
 	ofnExplorer        = 0x00080000
 
-	idTrayShow   = 201
-	idTrayToggle = 202
-	idTrayCopy   = 203
-	idTrayExit   = 204
+	idTrayShow        = 201
+	idTrayToggle      = 202
+	idTrayCopy        = 203
+	idTrayExit        = 204
+	idTraySystemProxy = 205
+	idTrayRepairProxy = 206
 
 	mbOK            = 0x00000000
 	mbIconError     = 0x00000010
@@ -919,6 +921,13 @@ func RunPlatformUI(cfg Config) error {
 	defer ui.releaseMutex()
 
 	ctrl := NewSessionController(cfg, ControllerDeps{
+		NativeRouting: true,
+		CopyDeviceCode: func(code string) error {
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+			return copyTextToClipboard(ui.hwndAtomic.Load(), code)
+		},
+		OpenDevicePage: openDevicePage,
 		OnStateTransition: func(_ ControllerState) {
 			// At most 1 message per FSM state transition so hidden tray icon updates immediately (0 per-log PostMessage).
 			if hwnd := ui.hwndAtomic.Load(); hwnd != 0 {
@@ -1260,6 +1269,11 @@ func (u *winUI) handleMessage(hwnd uintptr, msg uint32, wParam, lParam uintptr) 
 				u.ctrl.Logs().Append(LogWarn, "[UI] Clipboard copy failed: "+err.Error())
 				u.pushToast("Clipboard busy — retry copy", "warn")
 			}
+		case idTraySystemProxy:
+			enabled := u.ctrl.routes.snapshot().DesiredMode != ProxyModeSystemProxy
+			u.updateRouting(routeEdit{Enabled: &enabled})
+		case idTrayRepairProxy:
+			u.repairRouting(false)
 		case idTrayExit:
 			if u.confirmStopPolicyBeforeInteractiveExit() {
 				u.requestFullExit()
@@ -1317,9 +1331,17 @@ func (u *winUI) handleMessage(hwnd uintptr, msg uint32, wParam, lParam uintptr) 
 		return 0
 
 	case wmQueryEndSession:
+		if u.ctrl != nil {
+			u.ctrl.routes.detach(nil)
+		}
 		return 1
 
 	case wmEndSession:
+		if wParam == 0 && u.ctrl != nil {
+			if sup := u.ctrl.activeSup.Load(); sup != nil {
+				u.ctrl.routes.resume(sup)
+			}
+		}
 		if wParam != 0 {
 			u.requestFullExitWithTimeout(exitShutdownTimeout(u.cfg.StopTimeout, true))
 		}
@@ -1607,12 +1629,11 @@ func (u *winUI) requestFullExitWithTimeout(timeout time.Duration) {
 	u.pendingSheetJSON = ""
 	u.removeTrayIcon()
 	u.hwndAtomic.Store(0)
-	// Release single-instance mutex before blocking in bounded WAN teardown so a quick
-	// re-launch after clicking [X] creates a clean fresh instance instead of being dropped.
-	u.releaseMutex()
 	if u.ctrl != nil {
+		u.ctrl.routes.detach(nil)
 		u.ctrl.ShutdownAndWait(timeout)
 	}
+	u.releaseMutex()
 	if u.hwnd != 0 {
 		_, _, _ = procDestroyWindow.Call(u.hwnd)
 	}
@@ -1996,6 +2017,29 @@ func (u *winUI) handleWebMessage(raw string) {
 			}
 		}
 
+	case "set_routing":
+		var p routeEdit
+		if json.Unmarshal(env.Payload, &p) == nil {
+			u.updateRouting(p)
+		}
+	case "repair_system_proxy", "repair_and_restart_proxy":
+		u.repairRouting(env.Type == "repair_and_restart_proxy")
+	case "copy_auth_code":
+		if code := u.ctrl.authCode.Load(); code != nil {
+			if copyTextToClipboard(u.hwnd, *code) == nil {
+				u.pushToast("Code copied", "success")
+			} else {
+				u.pushToast("Clipboard busy. Select the code to copy it.", "warn")
+			}
+		}
+	case "cancel_switch_account":
+		if u.ctrl != nil {
+			u.ctrl.CancelSwitchAccount()
+		}
+	case "open_auth_browser":
+		if u.ctrl != nil && u.ctrl.authCode.Load() != nil && openDevicePage() != nil {
+			u.pushToast("Open github.com/login/device in your browser", "warn")
+		}
 	case "switch_account":
 		if u.ctrl == nil {
 			return
@@ -2273,8 +2317,14 @@ func (u *winUI) showTrayMenu() {
 	insertMenuString(hMenu, 0, idTrayShow, showLabel)
 	insertMenuString(hMenu, 1, idTrayToggle, toggleLabel)
 	insertMenuString(hMenu, 2, idTrayCopy, fmt.Sprintf("Copy Proxy (%s)", snap.LocalAddr))
-	insertMenuSeparator(hMenu, 3)
-	insertMenuString(hMenu, 4, idTrayExit, "Exit NetShaper")
+	label := "System Proxy (Off)"
+	if snap.ProxyHealth.DesiredMode == ProxyModeSystemProxy {
+		label = "System Proxy (On)"
+	}
+	insertMenuString(hMenu, 3, idTraySystemProxy, label)
+	insertMenuString(hMenu, 4, idTrayRepairProxy, "Repair Windows Proxy")
+	insertMenuSeparator(hMenu, 5)
+	insertMenuString(hMenu, 6, idTrayExit, "Exit NetShaper")
 
 	var pt winPoint
 	_, _, _ = procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))

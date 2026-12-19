@@ -34,7 +34,7 @@ const (
 	TerminalRingCapacity     = 500
 	TerminalSmartCapacity    = 2500
 	TerminalMaxLineBytes     = 256
-	uiConfigFileName         = "netshaper_ui.json"
+	uiConfigFileName         = "ui_config.json"
 	defaultQuotaTimeout      = 10 * time.Second
 	defaultSnapInterval      = 1 * time.Second
 	defaultTimerTickInterval = 1 * time.Second
@@ -722,8 +722,9 @@ func SanitizeLoadedUIConfigTransport(cfg *UIConfig) {
 	s.store(cfg)
 }
 
-// UIConfig holds portable user UI preferences stored in netshaper_ui.json next to NetShaper.exe.
+// UIConfig holds portable user UI preferences stored in ui_config.json next to NetShaper.exe.
 type UIConfig struct {
+	extensions       string
 	CodespaceName    string `json:"codespace_name"`
 	MinimizeToTray   bool   `json:"minimize_to_tray"`
 	LastAccount      string `json:"last_account,omitempty"`
@@ -767,7 +768,15 @@ func ResolveUIConfigPaths() (primary string, fallback string) {
 	return primary, fallback
 }
 
-// LoadUIConfig loads netshaper_ui.json from explicitPath (if non-empty) or portable exe-adjacent / fallback path.
+func hasLegacyPrefs(path, explicit string) bool {
+	if explicit != "" {
+		return false
+	}
+	_, e := os.Stat(filepath.Join(filepath.Dir(path), "netshaper_ui.json"))
+	return e == nil
+}
+
+// LoadUIConfig loads ui_config.json from explicitPath (if non-empty) or portable exe-adjacent / fallback path.
 func LoadUIConfig(defaultCodespace string, explicitPath string) (UIConfig, string) {
 	def := DefaultUIConfig(defaultCodespace)
 	var candidates []string
@@ -775,10 +784,10 @@ func LoadUIConfig(defaultCodespace string, explicitPath string) (UIConfig, strin
 		candidates = []string{explicitPath}
 	} else {
 		p, fb := ResolveUIConfigPaths()
-		candidates = []string{p, fb}
+		candidates = []string{p, fb, filepath.Join(filepath.Dir(p), "netshaper_ui.json"), filepath.Join(filepath.Dir(fb), "netshaper_ui.json")}
 	}
 
-	for _, path := range candidates {
+	for index, path := range candidates {
 		data, err := os.ReadFile(path)
 		if err != nil {
 			continue
@@ -811,6 +820,10 @@ func LoadUIConfig(defaultCodespace string, explicitPath string) (UIConfig, strin
 		parsed.StopPolicy = NormalizeStopPolicy(parsed.StopPolicy)
 		parsed.RoutingProfile = NormalizeRoutingProfile(parsed.RoutingProfile)
 		parsed.Theme = NormalizeTheme(parsed.Theme)
+		// Continue to read older preferences. Keep writes in the v7.3 file.
+		if index >= 2 {
+			return parsed, candidates[index-2]
+		}
 		return parsed, path
 	}
 	return def, candidates[0]
@@ -835,7 +848,7 @@ func writeJSONAtomic(path string, v any) error {
 	return nil
 }
 
-// SaveUIConfig atomically persists netshaper_ui.json to preferredPath (falling back to %AppData%\NetShaper if read-only).
+// SaveUIConfig atomically persists ui_config.json to preferredPath (falling back to %AppData%\NetShaper if read-only).
 func SaveUIConfig(cfg UIConfig, preferredPath string) (string, error) {
 	if err := ValidateCodespaceName(cfg.CodespaceName); err != nil {
 		return "", err
@@ -905,6 +918,10 @@ type QuotaInfo struct {
 
 // UISnapshot is a 100% immutable value snapshot read wait-free by the Win32 UI thread T0.
 type UISnapshot struct {
+	ProxyHealth              ProxyHealthSnapshot
+	CustomBypass             string `json:"-"`
+	ReauthPhase              string
+	DeviceCodeCopied         bool
 	TransportStatus          string
 	TransportSettings        UITransportSettings `json:"transportSettings"`
 	TransportRestartRequired bool                `json:"transportRestartRequired"`
@@ -961,6 +978,9 @@ type UISnapshot struct {
 
 // ControllerDeps enables deterministic dependency injection for unit/chaos testing without network calls.
 type ControllerDeps struct {
+	NativeRouting         bool
+	CopyDeviceCode        func(string) error
+	OpenDevicePage        func() error
 	SupervisorDepsFactory func(cfg Config, guard *GitHubGuard, metrics *MetricsEmitter) SupervisorDeps
 	OpenLogger            func(cfg Config) (*EventLogger, error)
 	OpenMetrics           func(cfg Config, sessionID string) (*MetricsEmitter, error)
@@ -980,8 +1000,14 @@ type ControllerDeps struct {
 // SessionController strictly decouples the Win32 UI from Supervisor, TunnelPool, ProxyServer, and GitHubGuard.
 // All Supervisor creation, Run(ctx), teardown joins (<-runDoneCh), and Re-Auth run on ONE serialized lifecycleWorker.
 type SessionController struct {
-	deps  ControllerDeps
-	guard *GitHubGuard // Single process-lifetime GitHubGuard (immune to rapid Start/Stop spam)
+	routes       *RoutingController
+	authMu       sync.Mutex
+	authCanceled bool
+	authCancel   context.CancelFunc
+	reauthPhase  string
+	codeCopied   bool
+	deps         ControllerDeps
+	guard        *GitHubGuard // Single process-lifetime GitHubGuard (immune to rapid Start/Stop spam)
 
 	saveMu           sync.Mutex
 	cfgMu            sync.RWMutex
@@ -1106,7 +1132,7 @@ func NewSessionController(baseCfg Config, deps ControllerDeps) *SessionControlle
 	uiCfg, cfgPath := LoadUIConfig(baseCfg.CodespaceName, deps.UIConfigPath)
 	// With no preferences file preserve ParseConfig defaults, including
 	// implicit TLS and resolver settings on a managed CLI launch.
-	if _, err := os.Stat(cfgPath); err == nil {
+	if _, err := os.Stat(cfgPath); err == nil || hasLegacyPrefs(cfgPath, deps.UIConfigPath) {
 		mergeTransportLaunch(&baseCfg, uiCfg.TransportSettings())
 	}
 	if baseCfg.CodespaceExplicit {
@@ -1118,7 +1144,7 @@ func NewSessionController(baseCfg Config, deps ControllerDeps) *SessionControlle
 		baseCfg.CodespaceName = uiCfg.CodespaceName
 	}
 	telemetryPrivacy.RegisterSecretLiteral(baseCfg.CodespaceName)
-	if _, statErr := os.Stat(cfgPath); statErr == nil {
+	if _, statErr := os.Stat(cfgPath); statErr == nil || hasLegacyPrefs(cfgPath, deps.UIConfigPath) {
 		baseCfg.RoutingProfile = NormalizeRoutingProfile(uiCfg.RoutingProfile)
 	} else if strings.TrimSpace(baseCfg.RoutingProfile) != "" {
 		baseCfg.RoutingProfile = NormalizeRoutingProfile(baseCfg.RoutingProfile)
@@ -1185,6 +1211,9 @@ func NewSessionController(baseCfg Config, deps ControllerDeps) *SessionControlle
 		snapWakeCh:  make(chan struct{}, 1),
 		stopCtx:     stopCtx,
 		stopCancel:  stopCancel,
+	}
+	if deps.NativeRouting {
+		c.routes = newRoutingController(baseCfg, uiCfg, platformJournal(), c.signalSnapshot)
 	}
 	c.billingForbiddenAuthGen.Store(-1)
 	c.logs = NewTerminalRingBuffer(&c.dirtyMask)
@@ -2312,6 +2341,8 @@ func (c *SessionController) runSingleSupervisorSession() {
 	c.hasActiveSession = true
 	c.cfgMu.Unlock()
 	sup := NewSupervisor(cfg, eventLogger, supDeps)
+	sup.routes = c.routes
+	c.routes.attach(sup)
 	runCtx, runCancel := context.WithCancel(context.Background())
 	runDoneCh := make(chan error, 1)
 
@@ -2392,7 +2423,8 @@ func (c *SessionController) runSingleSupervisorSession() {
 }
 
 func (c *SessionController) executeReAuthSequence() {
-	defer c.reauthRequested.Store(false)
+	authCtx, finish := c.beginSignIn()
+	defer finish()
 	c.authGen.Add(1)
 	c.billingForbiddenAuthGen.Store(-1)
 	c.cancelInFlightQuota()
@@ -2412,7 +2444,7 @@ func (c *SessionController) executeReAuthSequence() {
 		if err := os.Remove(cachePath); err == nil {
 			c.appendTerminalLog(LogInfo, "[Auth] Cleared stale codespace_state_cache.json")
 		} else if !errors.Is(err, os.ErrNotExist) {
-			c.appendTerminalLog(LogWarn, fmt.Sprintf("[Auth] Could not remove state cache: %v", err))
+			c.appendTerminalLog(LogWarn, "[Auth] Could not remove state cache.")
 		}
 		if c.guard != nil {
 			c.guard.ClearSessionStopped()
@@ -2420,96 +2452,9 @@ func (c *SessionController) executeReAuthSequence() {
 		}
 	}
 
-	authCtx, cancel := context.WithTimeout(c.stopCtx, 5*time.Minute)
-	defer cancel()
-
-	authCtx = context.WithValue(authCtx, authPromptKey{}, func(code string) {
-		if code == "" {
-			c.authCode.Store(nil)
-		} else {
-			telemetryPrivacy.RegisterEphemeralSecret(code)
-			c.authCode.Store(&code)
-		}
-		c.dirtyMask.Or(DirtyAuth)
-		c.signalSnapshot()
-	})
-	defer c.authCode.Store(nil)
-	c.appendTerminalLog(LogInfo, "[Auth] Sign in through the browser. Check Account for the device code.")
-	code1, err1 := c.deps.RunInteractiveGH(authCtx, "auth", "login")
-	if err1 != nil || code1 != 0 {
-		msg := fmt.Sprintf("gh auth login exited with code %d", code1)
-		if err1 != nil {
-			msg = "GitHub browser login failed"
-		}
-		c.appendTerminalLog(LogError, "[Auth] "+msg)
-		c.cfgMu.Lock()
-		c.authInfo.Error = msg
-		c.authInfo.StatusText = "Re-Auth aborted"
-		c.authInfo.CheckedAt = c.deps.NowFn()
-		c.cfgMu.Unlock()
-		c.dirtyMask.Or(DirtyAuth)
-		c.setCtrlState(CtrlStopped)
+	info, ok := c.runAccountLogin(authCtx, cachePath)
+	if !ok {
 		return
-	}
-	c.appendTerminalLog(LogSuccess, "[Auth] Step 1/2 complete: gh auth login succeeded")
-
-	// Step 2: Interactive `gh auth refresh -h github.com -s codespace`.
-	c.appendTerminalLog(LogInfo, "[Auth] Step 2/2: Running 'gh auth refresh -h github.com -s codespace'...")
-	code2, err2 := c.deps.RunInteractiveGH(authCtx, "auth", "refresh", "-h", "github.com", "-s", "codespace")
-	if err2 != nil || code2 != 0 {
-		msg := fmt.Sprintf("gh auth refresh exited with code %d", code2)
-		if err2 != nil {
-			msg = "GitHub scope refresh failed"
-		}
-		c.appendTerminalLog(LogError, "[Auth] "+msg)
-		c.cfgMu.Lock()
-		c.authInfo.Error = msg
-		c.authInfo.StatusText = "Codespace scope refresh failed"
-		c.authInfo.CheckedAt = c.deps.NowFn()
-		c.cfgMu.Unlock()
-		c.dirtyMask.Or(DirtyAuth)
-		c.setCtrlState(CtrlStopped)
-		return
-	}
-	c.appendTerminalLog(LogSuccess, "[Auth] Step 2/2 complete: codespace scope refreshed")
-
-	// Step 3: Silent hidden `gh auth status` to refresh active username & scopes (multi-account aware).
-	statusCtx, statusCancel := context.WithTimeout(c.stopCtx, c.deps.QuotaTimeout)
-	stdout, stderr, _, stErr := c.deps.RunSilentGH(statusCtx, "auth", "status")
-	statusCancel()
-
-	combined := stdout + "\n" + stderr
-	info := ParseGHAuthStatus(combined)
-	info.CheckedAt = c.deps.NowFn()
-
-	// Fallback A: query live hidden `gh api /user --jq .login` before falling back to local hosts.yml,
-	// so live account switches never return a stale host username from disk.
-	if info.Username == "" {
-		uCtx, uCancel := context.WithTimeout(c.stopCtx, c.deps.QuotaTimeout)
-		uOut, _, uCode, uErr := c.deps.RunSilentGH(uCtx, "api", "/user", "--jq", ".login")
-		uCancel()
-		if uErr == nil && uCode == 0 {
-			login := strings.Trim(strings.TrimSpace(uOut), `"'`)
-			if login != "" && !strings.ContainsAny(login, " \t\r\n") {
-				info.LoggedIn = true
-				info.Username = login
-				info.StatusText = "Authenticated (GitHub API)"
-			}
-		}
-	}
-
-	// Fallback B: offline local GitHub CLI hosts.yml read if both `gh auth status` and live API failed.
-	if info.Username == "" {
-		if localUser := c.deps.ReadLocalHostsFn(); localUser != "" {
-			info.LoggedIn = true
-			info.Username = localUser
-			info.StatusText = "Authenticated (local gh config)"
-		}
-	}
-
-	if stErr != nil && !info.LoggedIn {
-		info.Error = stErr.Error()
-		info.StatusText = "Auth status check failed"
 	}
 
 	c.authGen.Add(1)
@@ -2533,7 +2478,7 @@ func (c *SessionController) executeReAuthSequence() {
 
 	c.saveMu.Unlock()
 	c.dirtyMask.Or(DirtyAuth | DirtyQuota)
-	c.setCtrlState(CtrlStopped)
+	c.authPhase("done", false)
 }
 
 func (c *SessionController) executeStopCodespaceSequence() {
@@ -2572,7 +2517,7 @@ func (c *SessionController) executeStopCodespaceSequence() {
 
 	c.appendTerminalLog(LogInfo, fmt.Sprintf("[Codespace] Stopping Codespace %s...", csName))
 	stopCtx, cancel := context.WithTimeout(c.stopCtx, stopTimeout)
-	stdout, stderr, code, err := c.deps.RunSilentGH(stopCtx, "codespace", "stop", "-c", csName)
+	stdout, stderr, code, err := c.deps.RunSilentGH(c.controlContext(stopCtx), "codespace", "stop", "-c", csName)
 	holdDispatch(stopRes).finishLegacyCommand(err)
 	cancel()
 
@@ -2587,7 +2532,7 @@ func (c *SessionController) executeStopCodespaceSequence() {
 		if c.guard != nil && IsQuotaRateLimitOrWAF(combined) {
 			c.guard.RecordFailure(combined)
 		}
-		errMsg := truncateUTF8(combined, 140)
+		errMsg := "Check GitHub connectivity and permissions."
 		c.setLastError("Stop server failed: " + errMsg)
 		c.appendTerminalLog(LogError, "[Codespace] Stop failed: "+errMsg)
 		return
@@ -2659,7 +2604,7 @@ func (c *SessionController) runQuotaCheck(qParentCtx context.Context, gen uint64
 
 	c.appendTerminalLog(LogInfo, "[Quota] Querying GitHub Codespaces API (on-demand)...")
 	qCtx, cancel := context.WithTimeout(qParentCtx, c.deps.QuotaTimeout)
-	stdout, stderr, code, err := c.deps.RunSilentGH(qCtx, "api", "/user/codespaces")
+	stdout, stderr, code, err := c.deps.RunSilentGH(c.controlContext(qCtx), "api", "/user/codespaces")
 	holdDispatch(qRes).finishLegacyCommand(err)
 	cancel()
 
@@ -2676,7 +2621,7 @@ func (c *SessionController) runQuotaCheck(qParentCtx context.Context, gen uint64
 		if c.guard != nil && IsQuotaRateLimitOrWAF(combined) {
 			c.guard.RecordFailure(combined)
 		}
-		errMsg := truncateUTF8(combined, 140)
+		errMsg := "Check GitHub connectivity and permissions."
 		c.cfgMu.Lock()
 		if c.authGen.Load() != gen {
 			c.cfgMu.Unlock()
@@ -2772,7 +2717,7 @@ func (c *SessionController) runQuotaCheck(qParentCtx context.Context, gen uint64
 
 			if billingAllowed {
 				bCtx, bCancel := context.WithTimeout(qParentCtx, c.deps.QuotaTimeout)
-				bOut, bErrOut, bCode, bErr := c.deps.RunSilentGH(bCtx, "api", fmt.Sprintf("/users/%s/settings/billing/usage", ownerLogin))
+				bOut, bErrOut, bCode, bErr := c.deps.RunSilentGH(c.controlContext(bCtx), "api", fmt.Sprintf("/users/%s/settings/billing/usage", ownerLogin))
 				holdDispatch(bRes).finishLegacyCommand(bErr)
 				bCancel()
 
@@ -2906,6 +2851,7 @@ func (c *SessionController) publishSnapshotNow() {
 	restart := c.hasActiveSession && transport != c.bootedTransport
 	ctrlSt := c.ctrlState
 	lastErr := c.lastErr
+	phase, copied := c.reauthPhase, c.codeCopied
 	auth := c.authInfo
 	quota := c.quotaInfo
 	sessAt := c.sessionAt
@@ -2927,6 +2873,8 @@ func (c *SessionController) publishSnapshotNow() {
 	stoppingCS := c.stoppingCodespace.Load()
 	timerActive, timerRemSec, timerAction := c.readTimerState(now.Round(0))
 	snap := UISnapshot{
+		ProxyHealth: c.routes.snapshot(), CustomBypass: c.routes.customText(),
+		ReauthPhase: phase, DeviceCodeCopied: copied,
 		BuildVersion:             BuildVersion,
 		TransportSettings:        transport,
 		TransportRestartRequired: restart,
@@ -3029,7 +2977,7 @@ func uiSnapshotsEqual(a, b UISnapshot) bool {
 		a.CodespaceName != b.CodespaceName || a.TransportStatus != b.TransportStatus ||
 		a.LocalAddr != b.LocalAddr ||
 		a.PoolSize != b.PoolSize ||
-		a.HealthyWorkers != b.HealthyWorkers ||
+		a.ProxyHealth != b.ProxyHealth || a.CustomBypass != b.CustomBypass || a.HealthyWorkers != b.HealthyWorkers ||
 		a.DegradedWorkers != b.DegradedWorkers ||
 		a.RoutingMode != b.RoutingMode ||
 		a.PrimaryTunnelID != b.PrimaryTunnelID ||
@@ -3054,7 +3002,7 @@ func uiSnapshotsEqual(a, b UISnapshot) bool {
 		a.GuardThrottleWindow != b.GuardThrottleWindow ||
 		a.GuardRateLimits != b.GuardRateLimits ||
 		a.LastError != b.LastError ||
-		a.Auth != b.Auth ||
+		a.ReauthPhase != b.ReauthPhase || a.DeviceCodeCopied != b.DeviceCodeCopied || a.Auth != b.Auth ||
 		a.Quota != b.Quota ||
 		a.CanEditCodespace != b.CanEditCodespace ||
 		a.ConfigPath != b.ConfigPath ||
@@ -3093,7 +3041,9 @@ type authPromptWriter struct {
 	show func(string)
 }
 
-var devicePattern = regexp.MustCompile(`(?i)one.time code[: ]+([A-Z0-9]{4}-[A-Z0-9]{4})\b`)
+var validLogin = regexp.MustCompile("^[A-Za-z0-9][A-Za-z0-9-]{0,38}$")
+var loginArgs = []string{"auth", "login", "--hostname", "github.com", "--git-protocol", "https", "--scopes", "codespace", "--web", "--skip-ssh-key"}
+var devicePattern = regexp.MustCompile(`\b([A-Z0-9]{4}-[A-Z0-9]{4})\b`)
 
 func (w *authPromptWriter) Write(p []byte) (int, error) {
 	n := len(p)
@@ -3113,7 +3063,7 @@ func (w *authPromptWriter) Write(p []byte) (int, error) {
 }
 func defaultRunInteractiveGH(ctx context.Context, args ...string) (int, error) {
 	if len(args) == 2 && args[0] == "auth" && args[1] == "login" {
-		args = append(args, "--hostname", "github.com", "--web")
+		args = loginArgs
 	}
 	cmd := hiddenCommand(ctx, "gh", args...)
 	show, _ := ctx.Value(authPromptKey{}).(func(string))
@@ -3123,8 +3073,12 @@ func defaultRunInteractiveGH(ctx context.Context, args ...string) (int, error) {
 	output := &authPromptWriter{show: show}
 	cmd.Stdout = output
 	cmd.Stderr = output
-	cmd.WaitDelay = time.Second
-	cmd.Env = append(cmd.Environ(), "NO_COLOR=1", "GH_PROMPT_DISABLED=1")
+	cmd.Stdin = strings.NewReader("\n\n")
+	lease, prepErr := prepareControl(ctx, cmd)
+	if prepErr != nil {
+		return -1, prepErr
+	}
+	defer lease.Close()
 	job, jobErr := NewProcessJob()
 	if err := cmd.Start(); err != nil {
 		if jobErr == nil && job != nil {
@@ -3169,6 +3123,14 @@ func defaultRunInteractiveGH(ctx context.Context, args ...string) (int, error) {
 // defaultRunSilentGH executes a bounded hidden gh CLI query (CREATE_NO_WINDOW + ProcessJob).
 func defaultRunSilentGH(ctx context.Context, args ...string) (string, string, int, error) {
 	cmd := hiddenCommand(ctx, "gh", args...)
+	if len(args) == 2 && args[0] == "auth" && args[1] == "status" {
+		cmd.Args = append(cmd.Args, "--hostname", "github.com", "--active")
+	}
+	lease, prepErr := prepareControl(ctx, cmd)
+	if prepErr != nil {
+		return "", "", -1, prepErr
+	}
+	defer lease.Close()
 
 	var outBuf, errBuf bytes.Buffer
 	cmd.Stdout = &outBuf
@@ -3756,6 +3718,11 @@ type UIWorkerIPC struct {
 
 // UISnapshotIPC is the JSON wire representation of a UISnapshot pushed to the UI frontend.
 type UISnapshotIPC struct {
+	ProxyHealth              ProxyHealthSnapshot `json:"proxyHealth"`
+	CustomBypass             string              `json:"customBypass,omitempty"`
+	ReauthPhase              string              `json:"reauthPhase,omitempty"`
+	DeviceCodeCopied         bool                `json:"deviceCodeCopied,omitempty"`
+	AuthError                string              `json:"authError,omitempty"`
 	TransportStatus          string              `json:"transportStatus,omitempty"`
 	DeviceCode               string              `json:"deviceCode,omitempty"`
 	TransportSettings        UITransportSettings `json:"transportSettings"`
@@ -4017,34 +3984,42 @@ func BuildSnapshotIPC(snap UISnapshot) UISnapshotIPC {
 		APILimit5m:               apiLimit5m,
 		APIUsed1h:                snap.GuardCallsHour,
 		APILimit1h:               apiLimit1h,
-		GitHubUser:               snap.Auth.Username,
-		HasCodespace:             snap.CodespaceName != "" && snap.CodespaceName != DefaultCodespaceName,
-		CanEditCodespace:         snap.CanEditCodespace,
-		StopPolicy:               NormalizeStopPolicy(snap.StopPolicy),
-		QuotaStatus:              safeText(formatQuotaStatusIPC(snap.Quota)),
-		QuotaChecking:            snap.Quota.Loading,
-		ExportStatus:             snap.ExportStatus,
-		StatusDetail:             safeText(formatStatusDetailIPC(snap)),
-		Workers:                  workers,
-		MaxActiveConns:           maxActiveConns,
-		UnderlayMs:               underlayMs,
-		GuardThrottleWaitMs:      snap.GuardThrottleWaitMS,
-		GuardThrottleReason:      snap.GuardThrottleReason,
-		GuardThrottleWindow:      snap.GuardThrottleWindow,
-		QuotaChecked:             snap.Quota.Checked,
-		QuotaCodespaceState:      snap.Quota.CodespaceState,
-		QuotaMachine:             formatQuotaMachineShort(snap.Quota),
-		QuotaHoursText:           formatQuotaHoursIPC(snap.Quota),
-		QuotaError:               safeText(formatQuotaErrorIPC(snap.Quota)),
-		TimerActive:              snap.TimerActive,
-		TimerRemainingSec:        snap.TimerRemainingSec,
-		TimerAction:              snap.TimerAction,
+
+		HasCodespace:        snap.CodespaceName != "" && snap.CodespaceName != DefaultCodespaceName,
+		CanEditCodespace:    snap.CanEditCodespace,
+		StopPolicy:          NormalizeStopPolicy(snap.StopPolicy),
+		QuotaStatus:         safeText(formatQuotaStatusIPC(snap.Quota)),
+		QuotaChecking:       snap.Quota.Loading,
+		ExportStatus:        snap.ExportStatus,
+		StatusDetail:        safeText(formatStatusDetailIPC(snap)),
+		Workers:             workers,
+		MaxActiveConns:      maxActiveConns,
+		UnderlayMs:          underlayMs,
+		GuardThrottleWaitMs: snap.GuardThrottleWaitMS,
+		GuardThrottleReason: snap.GuardThrottleReason,
+		GuardThrottleWindow: snap.GuardThrottleWindow,
+		QuotaChecked:        snap.Quota.Checked,
+		QuotaCodespaceState: snap.Quota.CodespaceState,
+		QuotaMachine:        formatQuotaMachineShort(snap.Quota),
+		QuotaHoursText:      formatQuotaHoursIPC(snap.Quota),
+		QuotaError:          safeText(formatQuotaErrorIPC(snap.Quota)),
+		TimerActive:         snap.TimerActive,
+		TimerRemainingSec:   snap.TimerRemainingSec,
+		TimerAction:         snap.TimerAction,
 	}
 }
 
 // MarshalTrustedSnapshot is restricted to the embedded local view.
 func MarshalTrustedSnapshot(s UISnapshot, code *string) ([]byte, error) {
 	data := BuildSnapshotIPC(s)
+	data.GitHubUser = s.Auth.Username
+	data.ProxyHealth = s.ProxyHealth
+	data.CustomBypass = s.CustomBypass
+	data.ReauthPhase = s.ReauthPhase
+	data.DeviceCodeCopied = s.DeviceCodeCopied
+	if s.ReauthPhase == "error" {
+		data.AuthError = s.Auth.Error
+	}
 	if data.HasCodespace {
 		data.CodespaceName = s.CodespaceName
 	}

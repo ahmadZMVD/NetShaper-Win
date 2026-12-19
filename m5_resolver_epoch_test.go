@@ -26,7 +26,7 @@ func TestM5Address(t *testing.T) {
 			t.Errorf("%s denied: %v", address, err)
 		}
 	}
-	for _, name := range []string{"api.github.com:443", "user@api.github.com", "api..github.com", "api.github.com..", "tést.invalid", "localhost"} {
+	for _, name := range []string{"api.github.com:443", "user@api.invalid", "api..github.com", "api.github.com..", "tést.invalid", "localhost"} {
 		if _, err := canonicalPublicHost(name); err == nil {
 			t.Errorf("unsafe host was accepted: %q", name)
 		}

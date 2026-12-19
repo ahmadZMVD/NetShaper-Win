@@ -761,7 +761,7 @@ export function showHelpSheet() {
     ['Recent (.jsonl)', 'Exports structured diagnostic lines from the active ring buffer.'],
     ['Full Archive (.zip)', 'Bundles rotated logs and session diagnostics for sharing.'],
     ['Scroll lock', 'Scrolling up or selecting text pauses auto-follow until you click Latest.'],
-    ['Shortcuts', 'Ctrl+1 Home, Ctrl+2 Terminal, Ctrl+3 Account, Ctrl+4 Help, Esc closes sheets.'],
+    ['Shortcuts', 'Ctrl+1 Home, Ctrl+2 Terminal, Ctrl+3 Settings, Ctrl+4 Help, Esc closes sheets.'],
   ];
 
   for (const [k, v] of items) {

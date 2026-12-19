@@ -14,6 +14,11 @@ func main() {
 		fmt.Println(BuildVersion)
 		return
 	}
+	if restored, e := RestoreDirtyNetworkStateIfPresent(); e != nil {
+		log.Print("PROXY_RECOVERY_PENDING")
+	} else if restored {
+		log.Print("ORPHAN_PROXY_STATE_RECOVERED")
+	}
 	log.SetFlags(log.Ltime | log.Lmicroseconds)
 
 	cfg, err := ParseConfig(os.Args[1:])
@@ -80,6 +85,9 @@ func runHeadlessCLI(cfg Config) {
 		},
 	})
 
+	headlessUI := DefaultUIConfig(cfg.CodespaceName)
+	sup.routes = newRoutingController(cfg, headlessUI, nil, nil)
+	sup.routes.attach(sup)
 	signalCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
 	ctx, cancel := context.WithCancel(signalCtx)

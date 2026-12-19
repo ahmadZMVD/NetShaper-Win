@@ -47,7 +47,7 @@ func TestV722AllDiagnosticSinksRedacted(t *testing.T) {
 	history := filepath.Join(dir, "events.jsonl")
 	secret := "private-space-722"
 	telemetryPrivacy.RegisterSecretLiteral(secret)
-	line := secret + " one-time code: A9BC-D2EF C:\\Users\\private-user\\app.exe\nAuthorization: Bearer secret-header"
+	line := secret + " one-time code: A9BC-D2EF Z:\\Users\\private-user\\app.exe\nAuthorization: Bearer secret-header"
 	line += "\n" + `{"user_code":"Z9BC-D2EF","device_code":"canary-code","Cookie":"session=canary","codespace_name":"unregistered-name"}`
 	var segment bytes.Buffer
 	gz := gzip.NewWriter(&segment)

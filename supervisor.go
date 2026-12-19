@@ -23,7 +23,7 @@ import (
 var (
 	// BuildVersion and BuildCommit identify the compiled NetShaper binary in SESSION_START logs.
 	// Overridable via `-ldflags "-X main.BuildVersion=... -X main.BuildCommit=..."`.
-	BuildVersion = "7.2.2"
+	BuildVersion = "v7.3.0"
 	BuildCommit  = "dev"
 
 	ghVersionOnce sync.Once
@@ -286,6 +286,7 @@ type SupervisorDeps struct {
 // Module 3 (Streaming-Aware Multiplexed ProxyServer), Module 4 (Read-Only NetHygiene Preflight),
 // and Module 5 (Orthogonal NDJSON MetricsEmitter).
 type Supervisor struct {
+	routes  *RoutingController
 	cfg     Config
 	deps    SupervisorDeps
 	logger  *EventLogger
@@ -592,6 +593,11 @@ func defaultStartGHChild(_ context.Context, cfg Config, stderr io.Writer) (*exec
 
 func defaultStopCodespace(ctx context.Context, cfg Config) (int, string, error) {
 	cmd := hiddenCommand(ctx, "gh", "codespace", "stop", "-c", cfg.CodespaceName)
+	lease, prepErr := prepareControl(context.WithValue(ctx, controlConfigKey{}, cfg), cmd)
+	if prepErr != nil {
+		return -1, "", prepErr
+	}
+	defer lease.Close()
 	// Bound inherited output pipe waits even when a descendant retains a handle.
 	cmd.WaitDelay = 100 * time.Millisecond
 
@@ -812,6 +818,7 @@ func (s *Supervisor) setState(next SupervisorState) {
 
 // RequestShutdown triggers an idempotent, ordered shutdown from signal or stdin handlers.
 func (s *Supervisor) RequestShutdown(reason string) {
+	s.routes.detach(s)
 	s.shutdownMu.Lock()
 	if s.shutdownReason == "" {
 		s.shutdownReason = reason
@@ -2229,6 +2236,7 @@ func (s *Supervisor) waitReconnectBackoff(ctx context.Context, attempt int, preG
 
 func (s *Supervisor) executeOrderedShutdown() {
 	s.shutdownOnce.Do(func() {
+		s.routes.detach(s)
 		s.setState(StateShutdown)
 
 		started := time.Now()

@@ -994,11 +994,9 @@ func TestStage1_IT06_Stage3WebView2SnapshotAndBuildIntegrity(t *testing.T) {
 	ctrl.ShutdownAndWait(3 * time.Second)
 
 	// Verify Stage 3 WebView2 files that MUST remain byte-for-byte untouched match baseline SHA-256 manifest.
-	manifestRaw, err := os.ReadFile(filepath.Join("artifacts", "stage1_baseline_sha256.json"))
-	if err != nil {
-		t.Fatalf("IT-06 read baseline manifest: %v", err)
-	}
-	var baseline map[string]string
+	// v7.3.0 package-local pins replace the external development inventory.
+ manifestRaw:=[]byte(v730AssetSHA256)
+ var baseline map[string]string
 	if err := json.Unmarshal(manifestRaw, &baseline); err != nil {
 		t.Fatalf("IT-06 parse baseline manifest: %v", err)
 	}
